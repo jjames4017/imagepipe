@@ -620,7 +620,19 @@ function inputFor(f, val, path) {
     default: return `<input type="text" data-path="${esc(path.join("."))}" data-type="${f.type}" ${f.optional ? 'data-optional="1"' : ""} ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ""} value="${esc(v ?? "")}">`;
   }
 }
+// naming previews (same rules as imagepipe/phase2/names.py)
+const NSAMPLE = {id: "IP01JDX4K9M2Q7R3T5V8", date: "2015-06-14", time: "153012", year: "2015", month: "06", day: "14",
+  original: "IMG-0042", camera: "iPhone-6", place: "Taupo-NZ"};
+function previewName(tpl, kind) {
+  tpl = (tpl || "").trim();
+  if (kind === "folder") return (tpl.replace(/\{(year|month|day)\}/g, (m, k) => NSAMPLE[k]).replace(/^\/+|\/+$/g, "") || "?") + "/   (no date: undated/)";
+  if (!tpl.startsWith("{id}")) return "must start with {id}";
+  const bad = [...tpl.matchAll(/\{([a-z]+)\}/g)].map(m => m[1]).filter(k => !(k in NSAMPLE));
+  if (bad.length) return "unknown token: {" + bad.join("}, {") + "}";
+  return tpl.replace(/\{([a-z]+)\}/g, (m, k) => NSAMPLE[k]) + ".jpg";
+}
 function fieldRow(f, html) {
+  if (f.preview) html += `<div class="help" data-preview-for="${esc(f.key)}" data-kind="${esc(f.preview)}"></div>`;
   return `<div class="field"><div><b>${esc(f.label)}</b>${f.help ? `<div class="help">${esc(f.help)}</div>` : ""}</div><div>${html}</div></div>`;
 }
 function recordHtml(f, rec, path) {
@@ -678,6 +690,12 @@ function renderForm(data) {
     `<button class="b" type="button" data-stab="${i}">${esc(s.label)}</button>`).join("")}</div>`;
   form.innerHTML = bar + out.join("");
   showSettingsTab(SETTAB);
+  const updPreviews = () => form.querySelectorAll("[data-preview-for]").forEach(el => {
+    const inp = el.parentElement.querySelector("input[type=text]");
+    if (inp) el.textContent = "Example: " + previewName(inp.value, el.dataset.kind);
+  });
+  updPreviews();
+  form.oninput = updPreviews;
   form.onclick = e => {
     const t = e.target;
     if (t.matches("#s-tabs [data-stab]")) showSettingsTab(Number(t.dataset.stab));
@@ -761,8 +779,21 @@ function collectForm() {
   }
   return data;
 }
+function changedConfirmFields() {
+  const out = [];
+  for (const sec of SCHEMA) for (const f of sec.fields) {
+    if (!f.confirm) continue;
+    const old = (sec.section ? (CFG.data[sec.section] || {}) : CFG.data)[f.key] ?? f.default;
+    const el = document.querySelector(`[data-path="${sec.section ? sec.section + "." : ""}${f.key}"]`);
+    if (el && el.value.trim() !== String(old ?? "").trim()) out.push(`${f.label}: ${old ?? ""} -> ${el.value.trim()}`);
+  }
+  return out;
+}
 $("#s-save").onclick = async () => {
   const msg = $("#s-msg");
+  const changed = mode === "form" ? changedConfirmFields() : [];
+  if (changed.length && !confirm("You are changing:\n\n" + changed.join("\n") +
+      "\n\nOnly new photos (and new IDs) will use this. Photos already named, moved or given an ID keep theirs.\n\nSave?")) return;
   try {
     const r = mode === "raw" ? await api("/api/config/raw", {text: $("#s-raw").value}) : await api("/api/config", {data: collectForm()});
     if (r.ok) { showMsg(msg, "Saved." + (r.backup ? " Previous file kept as " + r.backup : ""), true); await loadMeta(); await loadSettings(); }

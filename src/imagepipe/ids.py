@@ -1,6 +1,8 @@
 """Pipeline IDs, shared by triage and the ImagePipe stages.
 
-Format: "IP" followed by 16 Crockford base32 characters, e.g. IP01JDX4Q8M3K7ZB2R.
+Format: a prefix ("IP" unless set otherwise with `id_prefix`) followed by 16 Crockford base32
+characters, e.g. IP01JDX4Q8M3K7ZB2R. IDs made with an earlier prefix (`id_prefixes_earlier`) are
+still recognised.
 
 - The first 9 characters are the creation time in milliseconds, so IDs sort by
   the order they were made.
@@ -8,7 +10,7 @@ Format: "IP" followed by 16 Crockford base32 characters, e.g. IP01JDX4Q8M3K7ZB2R
   part counts up, so one process never makes the same ID twice.
 
 An ID is written into a file's own metadata as XMP-dc:Identifier and put at the
-front of its file name (<ID>_...). Any stage that finds an existing ID keeps it.
+front of its file name (<ID>... ). Any stage that finds an existing ID keeps it.
 """
 
 from __future__ import annotations
@@ -18,12 +20,32 @@ import re
 import threading
 import time
 
-PREFIX = "IP"
+DEFAULT_PREFIX = "IP"
+PREFIX_RE = re.compile(r"^[A-Z]{1,4}$")
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 RAND_BITS = 35
-ID_PATTERN = r"IP[0-9A-HJKMNP-TV-Z]{16}"
-ID_RE = re.compile(rf"^{ID_PATTERN}$")
-NAME_ID_RE = re.compile(rf"^({ID_PATTERN})(?:_|\.|$)")
+BODY = r"[0-9A-HJKMNP-TV-Z]{16}"
+
+
+def _patterns(prefixes: list[str]) -> tuple[str, re.Pattern, re.Pattern]:
+    alt = "|".join(sorted({re.escape(p) for p in prefixes}, key=len, reverse=True))
+    pattern = rf"(?:{alt}){BODY}"
+    return pattern, re.compile(rf"^{pattern}$"), re.compile(rf"^({pattern})(?:_|\.|$)")
+
+
+PREFIX = DEFAULT_PREFIX
+ID_PATTERN, ID_RE, NAME_ID_RE = _patterns([PREFIX])
+
+
+def configure(prefix: str = DEFAULT_PREFIX, earlier: list[str] | None = None) -> None:
+    """Set the prefix for new IDs; IDs with the earlier prefixes (and IP) are still recognised."""
+    global PREFIX, ID_PATTERN, ID_RE, NAME_ID_RE
+    prefix = (prefix or DEFAULT_PREFIX).strip()
+    if not PREFIX_RE.match(prefix):
+        raise ValueError("The ID prefix must be 1 to 4 capital letters (A-Z)")
+    known = [prefix, DEFAULT_PREFIX, *[p.strip() for p in (earlier or []) if p and p.strip()]]
+    PREFIX = prefix
+    ID_PATTERN, ID_RE, NAME_ID_RE = _patterns(known)
 
 _lock = threading.Lock()
 _last_ms = -1

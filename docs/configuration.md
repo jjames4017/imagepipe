@@ -12,6 +12,8 @@ silently ignored.
 | Key | Required | Default | Meaning |
 |---|---|---|---|
 | `timezone` | no | `Australia/Brisbane` | Used for timestamps in the manifest, logs and reports |
+| `id_prefix` | no | `IP` | New pipeline IDs start with this (1-4 capital letters), then 16 time-sortable characters. Changing it only affects new IDs |
+| `id_prefixes_earlier` | no | `[]` | Prefixes used before; IDs with them are still recognised (the web UI adds the old prefix when it changes) |
 | `manifest` | yes | | Path of the manifest database file |
 | `log_dir` | yes | | Folder for daily log files |
 | `reports_dir` | yes | | Folder for reports and CSV exports |
@@ -79,6 +81,11 @@ categories whose pipeline is `imagepipe`).
 | `burst_gap_seconds` | `2` | Photos from one camera this close together count as one burst... |
 | `burst_min` | `3` | ...when there are at least this many (flagged only) |
 | `low_res_pixels` | `1000` | A photo whose long edge is shorter is flagged low resolution |
+| `file_name` | `{id}` | Kept photos are renamed to this plus their extension (Live Photo clip and RAW sidecar follow). Must start with `{id}`. Tokens: `{id}` `{date}` `{time}` `{year}` `{month}` `{day}` `{original}` (first name) `{camera}` `{place}` (from GPS); a token with no value is left out with its separator |
+| `library_folders` | `{year}/{year}-{month}` | Folders in the library, used when photos move there (later stage). Tokens `{year}` `{month}` `{day}`; no date -> `undated` |
+
+Changing `id_prefix`, `file_name` or `library_folders` in the web UI asks first:
+only new IDs/photos use the new value; existing ones keep theirs.
 
 The PDF check's setting is in the `triage` section: `pdf_text_words` (default
 7) - see [Check PDFs](stages/triage.md#check-pdfs). (`pdf_photo_coverage` and

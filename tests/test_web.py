@@ -292,3 +292,22 @@ def test_conflicts_tab_api(tmp_path, monkeypatch):
         app.resolve_conflict({"id": row["id"], "choice": "nope"})
     res = app.resolve_conflict({"id": row["id"], "choice": "takeout"})
     assert res["resolved"] == 1 and app.meta()["conflicts_pending"] == 0
+
+
+def test_id_prefix_change_keeps_old_prefix_recognised(web):
+    from imagepipe import ids
+
+    base, cfg, vault, app = web
+    data = get(base, "/api/config")["data"]
+    data["id_prefix"] = "JJ"
+    assert post(base, "/api/config", {"data": data})["ok"]
+    data = get(base, "/api/config")["data"]
+    data["id_prefix"] = "JH"
+    assert post(base, "/api/config", {"data": data})["ok"]
+    saved = yaml.safe_load(cfg.path.read_text())
+    assert saved["id_prefix"] == "JH" and saved["id_prefixes_earlier"] == ["JJ"]
+    data = get(base, "/api/config")["data"]
+    data["id_prefix"] = "ip1"
+    r = post(base, "/api/config", {"data": data})
+    assert not r["ok"] and "capital letters" in r["error"]
+    ids.configure()  # back to IP for the other tests

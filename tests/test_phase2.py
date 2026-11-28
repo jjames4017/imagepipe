@@ -238,3 +238,23 @@ def test_triaged_photo_named_id_with_pre_triage_name_kept(tmp_path, monkeypatch)
     out = subprocess.run(["exiftool", "-s3", "-XMP-xmpMM:PreservedFileName", str(done[0])],
                          capture_output=True, text=True).stdout.strip()
     assert out == "IMG_0042 (copy).JPG"                                                # the name before triage
+
+
+@needs_exiftool
+def test_file_name_template(tmp_path, monkeypatch):
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    cfg.phase2.file_name = "{id}_{date}_{time}_{original}"
+    images = stack / "sorted" / "images" / "s"
+    images.mkdir(parents=True)
+    (images / "IMG 7.jpg").write_bytes(jpeg(date="2019:03:04 05:06:07"))
+    (images / "undated thing.jpg").write_bytes(jpeg(color=(9, 8, 7), date=None))
+    run_phase2(cfg)
+    run_phase2(cfg)
+    m = Manifest(cfg.manifest, cfg.tz)
+    names_ = sorted(Path(r[0]).name for r in m.db.execute("SELECT current_path FROM files"))
+    pids = {r[0] for r in m.db.execute("SELECT pipeline_id FROM files")}
+    m.close()
+    dated = [n for n in names_ if "2019-03-04" in n]
+    assert len(dated) == 1 and dated[0].endswith("_2019-03-04_050607_IMG-7.jpg")
+    other = [n for n in names_ if n not in dated][0]
+    assert other.endswith("_undated-thing.jpg") and other.split("_")[0] in pids   # no date: those tokens drop out
