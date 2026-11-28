@@ -71,6 +71,8 @@ class Config:
     tools: "ToolsConfig | None" = None
     phase2: "Phase2Config | None" = None
     photoprism_export: "PPExportConfig | None" = None
+    id_prefix: str = "IP"                                         # new pipeline IDs start with this
+    id_prefixes_earlier: list[str] = field(default_factory=list)  # still recognised in names and metadata
 
     @property
     def tz(self) -> ZoneInfo:
@@ -146,17 +148,29 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         raise ConfigError("notify.events must be a list of event names, e.g. [finished, error]")
 
     known_top = {"timezone", "manifest", "log_dir", "reports_dir", "sources", "catalogue", "notify", "triage",
-                 "tools", "phase2", "photoprism_export"}
+                 "tools", "phase2", "photoprism_export", "id_prefix", "id_prefixes_earlier"}
     unknown = {str(k) for k in data} - known_top
     if unknown:
         raise ConfigError(f"Unknown top-level key(s): {', '.join(sorted(unknown))}")
 
+    from imagepipe import ids
     from imagepipe.phase2.config import parse_phase2
     from imagepipe.ppexport import parse_ppexport
     from imagepipe.tools import parse_tools
     from imagepipe.triage.config import parse_triage
 
+    id_prefix = str(data.get("id_prefix") or ids.DEFAULT_PREFIX).strip()
+    earlier = data.get("id_prefixes_earlier") or []
+    if not isinstance(earlier, list) or not all(isinstance(e, str) and ids.PREFIX_RE.match(e.strip()) for e in earlier):
+        raise ConfigError("id_prefixes_earlier must be a list of prefixes (1 to 4 capital letters each)")
+    try:
+        ids.configure(id_prefix, earlier)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
     return Config(
+        id_prefix=id_prefix,
+        id_prefixes_earlier=[e.strip() for e in earlier],
         timezone=timezone,
         manifest=Path(data["manifest"]),
         log_dir=Path(data["log_dir"]),

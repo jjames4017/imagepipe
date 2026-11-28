@@ -33,8 +33,8 @@ def problems(m, tools, r) -> list[str]:
         out.append(f"status {r['status']}")
     if not r["pipeline_id"]:
         out.append("no ID")
-    elif path.name != f"{r['pipeline_id']}{path.suffix}":
-        out.append("not named <ID>.<ext>")
+    elif ids.id_from_name(path.name) != r["pipeline_id"]:
+        out.append("name doesn't start with its ID")
     if not path.is_file():
         out.append("file missing")
         return out

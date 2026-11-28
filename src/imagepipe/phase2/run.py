@@ -48,7 +48,7 @@ from imagepipe.detect import EXT_KIND, IMAGE_EXT, RAW_EXT, SIDECAR_EXT, VIDEO_EX
 from imagepipe.fspath import to_db
 from imagepipe.manifest import Manifest
 from imagepipe.phase2 import conflicts as cf
-from imagepipe.phase2 import meta
+from imagepipe.phase2 import meta, names
 from imagepipe.progress import Progress
 from imagepipe.triage.apply import MoveError, free_name, transfer
 
@@ -96,6 +96,7 @@ class Phase2:
         self.m = Manifest(cfg.manifest, cfg.tz)
         self.tools = meta.Tools()
         self.run_id = None
+        self._geo = None  # place names for the {place} token, loaded when first needed
         self.stats: dict[str, int] = defaultdict(int)
         self.processing = self.tc.imagepipe_dir / "processing"
         self.excluded = self.tc.sorted_dir / "excluded"
@@ -122,6 +123,23 @@ class Phase2:
     def add_copy(self, file_id: int, original: str, role: str, dup_file_id: int | None = None) -> None:
         self.m.db.execute("INSERT OR IGNORE INTO copies (file_id, original_path, role, dup_file_id, created_at) "
                           "VALUES (?, ?, ?, ?, ?)", (file_id, to_db(original), role, dup_file_id, self.m.now()))
+
+    def new_name(self, r, pid: str, path: Path, md: dict, first_name: str | None, updates: dict) -> str:
+        tpl = self.p2.file_name
+        place = None
+        if "{place}" in tpl:
+            lat = updates.get("gps_lat", r["gps_lat"])
+            lon = updates.get("gps_lon", r["gps_lon"])
+            if (lat is None or lon is None) and md.get("gps"):
+                lat, lon = md["gps"]
+            if lat is not None and lon is not None:
+                if self._geo is None:
+                    from imagepipe.triage.naming import Geocoder
+                    self._geo = Geocoder(True)
+                place = (self._geo.places([(float(lat), float(lon))]) or [None])[0]
+        stem = names.file_stem(tpl, pid, updates.get("date_taken") or md.get("date") or r["date_taken"],
+                               Path(first_name).stem if first_name else None, r["camera_model"], place)
+        return stem + path.suffix
 
     def first_name(self, r) -> str | None:
         """The photo's name before anything renamed it: before triage (from the triage database), else as it
@@ -651,9 +669,10 @@ class Phase2:
             self.stats["write-failed"] += 1
             return
         self.stats["ids-written"] += 1
-        # <ID>.<ext> (decided 29 Nov 2026); a RAW's sidecar and a Live Photo clip are renamed with it
-        if path.name != f"{pid}{path.suffix}":
-            new = free_name(path.with_name(f"{pid}{path.suffix}"))
+        # the file name template (default {id}); a RAW's sidecar and a Live Photo clip are renamed with it
+        wanted = self.new_name(r, pid, path, md, first_name, updates)
+        if path.name != wanted:
+            new = free_name(path.with_name(wanted))
             os.rename(path, new)
             if raw and meta.sidecar_for(path).is_file():
                 os.rename(meta.sidecar_for(path), meta.sidecar_for(new))

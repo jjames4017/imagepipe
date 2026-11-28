@@ -14,6 +14,11 @@ from imagepipe.triage.config import EMBED_KINDS, FILESTACK_ENV, PIPELINES
 from imagepipe.triage.kinds import DEFAULT_CATEGORIES
 
 TOP = [
+    {"key": "id_prefix", "type": "str", "label": "ID prefix", "default": "IP", "confirm": True,
+     "help": "New pipeline IDs start with this (1 to 4 capital letters), then 16 characters that sort by time. "
+             "Changing it only affects new IDs: existing IDs keep theirs and are still recognised"},
+    {"key": "id_prefixes_earlier", "type": "list", "label": "Earlier ID prefixes (still recognised)", "optional": True,
+     "help": "Kept automatically: when the ID prefix changes, the old one is added here"},
     {"key": "timezone", "type": "str", "label": "Time zone", "default": "Australia/Brisbane",
      "help": "Used for timestamps in the databases, logs and reports"},
     {"key": "manifest", "type": "path", "label": "Manifest database", "help": "ImagePipe's manifest (SQLite file)"},
@@ -154,6 +159,15 @@ PHASE2 = [
     {"key": "burst_min", "type": "int", "label": "Burst: at least this many photos", "default": 3},
     {"key": "low_res_pixels", "type": "int", "label": "Low resolution below (long edge, pixels)", "default": 1000,
      "help": "Flagged only; whether a bigger copy exists is checked at stage 6"},
+    {"key": "file_name", "type": "str", "label": "File name", "default": "{id}", "preview": "file", "confirm": True,
+     "help": "Phase 2 renames each kept photo to this (plus its extension); its Live Photo clip and RAW sidecar "
+             "follow. Must start with {id}. Tokens: {id} {date} {time} {year} {month} {day} {original} {camera} "
+             "{place}. A token with no value is left out. Changing it only affects photos renamed after the change"},
+    {"key": "library_folders", "type": "str", "label": "Library folders", "default": "{year}/{year}-{month}",
+     "preview": "folder", "confirm": True,
+     "help": "Folders inside the library, used when photos move there (a later stage). Tokens: {year} {month} {day}; "
+             "photos with no date go to 'undated'. Set it before the first photos reach the library: changing it "
+             "later only affects photos moved after the change"},
 ]
 
 PPEXPORT = [

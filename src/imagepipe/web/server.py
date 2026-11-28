@@ -278,6 +278,15 @@ class App:
             return {"ok": False, "error": f"Not valid YAML: {exc}"}
         if not isinstance(data, dict):
             return {"ok": False, "error": "The config must be a mapping"}
+        old_prefix = str(self.config_data().get("id_prefix") or "IP").strip()
+        new_prefix = str(data.get("id_prefix") or "IP").strip()
+        if new_prefix != old_prefix:  # the old prefix stays recognised
+            earlier = [p for p in (data.get("id_prefixes_earlier") or []) if isinstance(p, str)]
+            if old_prefix not in earlier and old_prefix != "IP":
+                earlier.append(old_prefix)
+                data["id_prefixes_earlier"] = earlier
+                text = "# Saved by the ImagePipe web UI. The previous file is kept as a .bak copy.\n" + \
+                    yaml.safe_dump(data, sort_keys=False, allow_unicode=True, default_flow_style=False)
         folder = self.config_path.parent
         if not os.access(folder, os.W_OK):
             return {"ok": False, "error": f"The config folder {folder} is read-only. Mount it read-write to save."}
