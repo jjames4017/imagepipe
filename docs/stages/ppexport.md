@@ -41,7 +41,11 @@ as they are. Everything PhotoPrism estimated is left for ImagePipe's own checks.
 
 Each copy is made next to its destination, checked against PhotoPrism's SHA-1 of
 the original, written into, checked again (it must still open), then renamed into
-place. RAW files get a `<name>.<ext>.xmp` sidecar instead.
+place. RAW files get a `<name>.<ext>.xmp` sidecar instead. An original that is already damaged
+(it doesn't fully open) is still copied with your work written in, when the
+written copy is no worse; the report says so and counts it as `damaged-original`,
+and phase 2 then moves it to `excluded/10-corrupt` like any damaged photo.
+Slightly malformed XMP from some phones doesn't stop the writing.
 
 ## Commands
 

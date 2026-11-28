@@ -42,6 +42,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -288,6 +289,18 @@ def write_args(plan: dict) -> list[str]:
     return args
 
 
+def open_problem(path) -> str | None:
+    """Why the image doesn't fully open (decode), or None if it does."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Image.open(path) as im:
+                im.load()
+    except Exception as exc:  # noqa: BLE001 - any decode failure
+        return str(exc) or type(exc).__name__
+    return None
+
+
 def sha1_of(path) -> str:
     h = hashlib.sha1()
     with open(path, "rb") as fh:
@@ -358,17 +371,20 @@ class Exporter:
                 return "copied, sidecar written"
             if args or regions:
                 if args:
-                    out = meta._run(self.tools.w, ["-overwrite_original", "-P", *args, str(tmp)])
+                    out = meta._run(self.tools.w, ["-m", "-overwrite_original", "-P", *args, str(tmp)])
                     if "1 image files updated" not in out and "1 files updated" not in out:
                         raise OSError(f"exiftool: {out[:300]}")
                 if regions:
                     ok, msg = meta._write_regions(self.tools.w, tmp, regions)
                     if not ok:
                         raise OSError(f"face areas: {msg}")
-                if extension(dest.name) != "xmp":
-                    with Image.open(tmp) as im:  # the written copy must still open
-                        im.load()
                 note = "copied, written"
+                if extension(dest.name) != "xmp":
+                    problem = open_problem(tmp)  # the written copy must still open...
+                    if problem:
+                        if not open_problem(src):
+                            raise OSError(problem)
+                        note = f"copied, written (the original is already damaged: {problem})"  # ...no worse
             os.replace(tmp, dest)
             tmp = None
             return note
@@ -387,11 +403,11 @@ class Exporter:
             if side.exists():
                 shutil.copy2(side, tmp)
                 if args:
-                    out = meta._run(self.tools.w, ["-overwrite_original", "-P", *args, str(tmp)])
+                    out = meta._run(self.tools.w, ["-m", "-overwrite_original", "-P", *args, str(tmp)])
                     if "1 image files updated" not in out and "1 files updated" not in out:
                         raise OSError(f"exiftool (sidecar): {out[:300]}")
             else:
-                out = meta._run(self.tools.w, ["-P", *args, "-o", str(tmp), str(dest)])
+                out = meta._run(self.tools.w, ["-m", "-P", *args, "-o", str(tmp), str(dest)])
                 if not tmp.exists():
                     raise OSError(f"sidecar not created: {out[:300]}")
             if regions:
@@ -405,6 +421,7 @@ class Exporter:
                 tmp.unlink()
 
     def run(self) -> dict:
+        warnings.filterwarnings("ignore", module="PIL")  # damaged EXIF in some originals; not useful in the log
         if not self.originals.is_dir():
             raise ConfigError(f"PhotoPrism's originals aren't visible at {self.originals} - add the read-only mount")
         status = "finished"
@@ -469,6 +486,8 @@ class Exporter:
                             note = self.copy_one(src, dest, f.get("Hash"), fplan if summary else None, faces, f)
                             self.record(name, uid, str(dest), "done", summary, note)
                             self.bump("written" if summary else "copied")
+                            if "already damaged" in note:
+                                self.bump("damaged-original")
                             if faces:
                                 self.bump("faces", len(faces))
                             w.writerow([uid, name, str(dest), note, "; ".join(summary)])
