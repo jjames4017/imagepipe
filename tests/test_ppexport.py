@@ -205,9 +205,11 @@ def test_export(tmp_path, monkeypatch):
         assert m.db.execute("SELECT COUNT(*) FROM files WHERE source='intake/photoprism'").fetchone()[0] == 3
         m.close()
         clips = list((stack / "imagepipe" / "processing").rglob("*.mov"))
-        stills = [p for p in clips[0].parent.iterdir() if p.suffix == ".jpg" and "live" in p.name]
+        stills = [p for p in clips[0].parent.iterdir() if p.suffix == ".jpg" and p.stem == clips[0].stem]
         assert len(clips) == 1 and len(stills) == 1 and clips[0].stem == stills[0].stem   # renamed with its photo
         assert not list((stack / "imagepipe" / "intake" / "photoprism").rglob("*.jpg"))
+        still = read(stills[0])
+        assert still["XMP-xmpMM:PreservedFileName"] == "live.jpg"                       # PhotoPrism's name kept
         assert run_phase2(cfg)["batch"] == "2001-01"
     finally:
         fake.close()

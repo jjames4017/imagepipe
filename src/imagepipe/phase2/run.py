@@ -23,7 +23,7 @@ One batch per run:
 6. Stage 2b - the ID (and Takeout dates/GPS where the photo has none) is written into each
             kept file: into a copy first, which must open and read the ID back, then swapped
             in. RAW files get a sidecar <name>.<ext>.xmp instead. The file is renamed
-            <ID>_<name>. A Takeout value that disagrees with the photo is a conflict.
+            <ID>.<ext> (first name kept in XMP-xmpMM:PreservedFileName). A Takeout value that disagrees with the photo is a conflict.
 7. Checks - burst sequences flagged.
 
 Stopping (Stop button or Ctrl+C) keeps everything done; the next run carries on with the
@@ -37,6 +37,7 @@ import csv
 import json
 import logging
 import os
+import sqlite3
 import sys
 from collections import defaultdict
 from datetime import datetime
@@ -121,6 +122,24 @@ class Phase2:
     def add_copy(self, file_id: int, original: str, role: str, dup_file_id: int | None = None) -> None:
         self.m.db.execute("INSERT OR IGNORE INTO copies (file_id, original_path, role, dup_file_id, created_at) "
                           "VALUES (?, ?, ?, ?, ?)", (file_id, to_db(original), role, dup_file_id, self.m.now()))
+
+    def first_name(self, r) -> str | None:
+        """The photo's name before anything renamed it: before triage (from the triage database), else as it
+        arrived in phase 2 (the PhotoPrism export keeps PhotoPrism's names)."""
+        pid = r["pipeline_id"]
+        if pid and self.tc.database.exists():
+            try:
+                tdb = sqlite3.connect(f"file:{self.tc.database}?mode=ro", uri=True)
+                try:
+                    hit = tdb.execute("SELECT rel_path FROM files WHERE triage_id=? LIMIT 1", (pid,)).fetchone()
+                finally:
+                    tdb.close()
+                if hit and hit[0]:
+                    return os.path.basename(hit[0])
+            except sqlite3.Error:
+                pass
+        orig = self.original_path(r["id"])
+        return os.path.basename(orig) if orig else None
 
     def original_path(self, file_id: int) -> str | None:
         r = self.m.db.execute("SELECT original_path FROM copies WHERE file_id=? AND role='original' LIMIT 1",
@@ -591,6 +610,9 @@ class Phase2:
         raw = meta.is_raw(path)
         md = meta.read_meta(self.tools.r, path)
         tags: dict = {"XMP-dc:Identifier": pid}
+        first_name = self.first_name(r)
+        if first_name and first_name != f"{pid}{path.suffix}":
+            tags["XMP-xmpMM:PreservedFileName"] = first_name
         take = json.loads(r["takeout"]) if r["takeout"] else None
         updates: dict = {}
         if take:
@@ -629,9 +651,9 @@ class Phase2:
             self.stats["write-failed"] += 1
             return
         self.stats["ids-written"] += 1
-        # <ID>_<name>; a RAW's sidecar is renamed with it
-        if ids.id_from_name(path.name) != pid:
-            new = free_name(path.with_name(f"{pid}_{strip_id(path.name)}"))
+        # <ID>.<ext> (decided 29 Nov 2026); a RAW's sidecar and a Live Photo clip are renamed with it
+        if path.name != f"{pid}{path.suffix}":
+            new = free_name(path.with_name(f"{pid}{path.suffix}"))
             os.rename(path, new)
             if raw and meta.sidecar_for(path).is_file():
                 os.rename(meta.sidecar_for(path), meta.sidecar_for(new))
