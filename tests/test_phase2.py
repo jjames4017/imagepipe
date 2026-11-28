@@ -115,11 +115,14 @@ def test_phase2_batch(tmp_path, monkeypatch):
     md = meta.read_meta(tools.r, keeper["current_path"])
     assert "Beach" in md["keywords"] and md["rating"] == 4 and "Day one" in md["captions"]
     assert md["identifier"] == keeper["pipeline_id"]
-    assert Path(keeper["current_path"]).name.startswith(keeper["pipeline_id"] + "_")
+    assert Path(keeper["current_path"]).name == keeper["pipeline_id"] + ".jpg"            # named <ID>.<ext>
+    preserved = subprocess.run(["exiftool", "-s3", "-XMP-xmpMM:PreservedFileName", keeper["current_path"]],
+                               capture_output=True, text=True).stdout.strip()
+    assert preserved in ("b.jpg", "b2.jpg")                                               # first name kept
     assert "/imagepipe/processing/2020-01/images/holiday/" in keeper["current_path"]
     # c: extension corrected, date and GPS filled from Takeout
     c = rows["c.jpg"]
-    assert c["status"] == "processed" and c["current_path"].endswith("_c.png")
+    assert c["status"] == "processed" and c["current_path"].endswith(c["pipeline_id"] + ".png")
     md = meta.read_meta(tools.r, c["current_path"])
     assert md["date"] == "2020:01:02 03:04:05" and md["gps"] and round(md["gps"][0], 2) == -27.47
     # d: camera time and Takeout disagree -> pending conflict, nothing written for the date
@@ -200,8 +203,38 @@ def test_raw_gets_sidecar_not_written(tmp_path, monkeypatch):
     r = m.db.execute("SELECT * FROM files").fetchone()
     m.close()
     p = Path(r["current_path"])
-    assert r["status"] == "processed" and p.name == f"{r['pipeline_id']}_IMG_1.dng"
+    assert r["status"] == "processed" and p.name == f"{r['pipeline_id']}.dng"
     assert meta.sha256_file(p) == before                     # the RAW itself is never written
     side = meta.sidecar_for(p)
     out = subprocess.run(["exiftool", "-s3", "-XMP-dc:Identifier", str(side)], capture_output=True, text=True)
     assert out.stdout.strip() == r["pipeline_id"]
+
+
+@needs_exiftool
+def test_triaged_photo_named_id_with_pre_triage_name_kept(tmp_path, monkeypatch):
+    import sqlite3
+
+    from imagepipe.ids import new_id
+    from imagepipe.triage.db import SCHEMA
+
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    pid = new_id()
+    images = stack / "sorted" / "images" / "s" / "2014"
+    images.mkdir(parents=True)
+    triage_name = f"{pid}_2014-05-17_alderley-bathroom.jpg"
+    (images / triage_name).write_bytes(jpeg(date="2014:05:17 10:00:00"))
+    cfg.triage.database.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(cfg.triage.database)
+    db.executescript(SCHEMA)
+    db.execute("INSERT INTO files (triage_id, source, rel_path, logical_path, dir, origin, current_path, size, mtime) "
+               "VALUES (?, 's', '2014/IMG_0042 (copy).JPG', '2014/IMG_0042 (copy).JPG', '2014', 'x', ?, 1, 0)",
+               (pid, str(images / triage_name)))
+    db.commit()
+    db.close()
+    res = run_phase2(cfg)
+    assert res["status"] == "finished"
+    done = list((stack / "imagepipe" / "processing").rglob("*.jpg"))
+    assert [p.name for p in done] == [f"{pid}.jpg"]                                   # the same ID, ID-only name
+    out = subprocess.run(["exiftool", "-s3", "-XMP-xmpMM:PreservedFileName", str(done[0])],
+                         capture_output=True, text=True).stdout.strip()
+    assert out == "IMG_0042 (copy).JPG"                                                # the name before triage

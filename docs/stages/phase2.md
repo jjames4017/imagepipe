@@ -73,7 +73,11 @@ One batch per run.
    a copy is written, it must open and read the ID back, and only then replaces
    the original (keeping its modified time). **RAW files are never written**:
    they get a sidecar `<name>.<ext>.xmp` (digiKam's name for it). The photo is
-   renamed `<ID>_<name>`.
+   renamed to just its ID, `<ID>.<ext>` (decided 29 Nov 2026 - the library names
+   every photo by its ID); its RAW sidecar and a Live Photo clip are renamed with
+   it. The photo's first name - from before triage renamed it (looked up in the
+   triage database), or PhotoPrism's name for photos from the PhotoPrism export -
+   is written into `XMP-xmpMM:PreservedFileName` and kept in the manifest.
 7. **Burst check** - photos from one camera taken `burst_gap_seconds` or less
    apart, at least `burst_min` in a row, are flagged `burst`. Nothing is removed.
 
@@ -81,7 +85,7 @@ Photos then wait in `processing/<batch>/` for stage 5. A photo with a conflict
 waits as `pending-conflict` until you resolve it in the Conflicts tab (see
 [Web UI](../web-ui.md#conflicts)); the run carries on with the others.
 
-Every excluded file is renamed `<ID>_<name>`, kept flat in its folder, and gets
+Every excluded file is renamed `<ID>_<name>` (the name helps when reviewing), kept flat in its folder, and gets
 a row in `<reports_dir>/excluded.csv`. Each run writes
 `<reports_dir>/phase2/phase2-<batch>-<time>.md`.
 
