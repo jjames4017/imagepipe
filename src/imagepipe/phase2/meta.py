@@ -306,7 +306,7 @@ def safe_write(tools: Tools, path: Path, values: dict, ident: str | None = None,
         return False, "path contains a newline"
     target = sidecar_for(path) if is_raw(path) else path
     if is_raw(path) and not target.exists():  # a new sidecar from the RAW's own XMP + the new tags
-        args = ["-P", *tag_args(values), "-o", str(target), str(path)]
+        args = ["-m", "-P", *tag_args(values), "-o", str(target), str(path)]
         out = _run(et, args)
         if not target.exists():
             return False, f"sidecar not created: {out[:200]}"
@@ -316,7 +316,7 @@ def safe_write(tools: Tools, path: Path, values: dict, ident: str | None = None,
     tmp = target.with_name(f".ipw-{uuid.uuid4().hex[:8]}-{target.name}")
     try:
         shutil.copy2(target, tmp)
-        args = ["-overwrite_original", "-P", *tag_args(values), str(tmp)]
+        args = ["-m", "-overwrite_original", "-P", *tag_args(values), str(tmp)]
         out = _run(et, args) if values else "1 image files updated"
         if "1 image files updated" not in out and "1 files updated" not in out:
             return False, f"exiftool: {out[:300]}"
@@ -356,7 +356,8 @@ def struct_value(v) -> str:
 
 def _write_regions(et: ExifTool, target: Path, regions: dict) -> tuple[bool, str]:
     # A -json= file isn't read reliably through the stay-open exiftool, so the structure is passed inline.
-    out = _run(et, ["-overwrite_original", "-P", f"-XMP-mwg-rs:RegionInfo={struct_value(regions)}", str(target)])
+    # -m: some phones write slightly malformed XMP (e.g. duplicate properties); without it exiftool refuses
+    out = _run(et, ["-m", "-overwrite_original", "-P", f"-XMP-mwg-rs:RegionInfo={struct_value(regions)}", str(target)])
     ok = "1 image files updated" in out or "1 files updated" in out
     return ok, out[:200]
 

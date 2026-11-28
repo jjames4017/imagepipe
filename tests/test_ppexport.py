@@ -211,3 +211,19 @@ def test_export(tmp_path, monkeypatch):
         assert run_phase2(cfg)["batch"] == "2001-01"
     finally:
         fake.close()
+
+
+@needs_exiftool
+def test_damaged_original(tmp_path, monkeypatch):
+    cfg, stack, orig, fake = setup(tmp_path, monkeypatch)
+    try:
+        bad = orig / "batch_01" / "trip" / "b.jpg"
+        data = bad.read_bytes()
+        bad.write_bytes(data[: len(data) - 200])                       # truncated, as some originals are
+        fake.photos["pb"]["Files"][0]["Hash"] = sha1(bad)
+        res = run_export(cfg)
+        assert res["stats"].get("damaged-original") == 1 and not res["stats"].get("errors")
+        copy = stack / "imagepipe" / "intake" / "photoprism" / "batch_01" / "trip" / "b.jpg"
+        assert as_list(read(copy)["XMP-dc:Subject"]) == ["Review"]
+    finally:
+        fake.close()
