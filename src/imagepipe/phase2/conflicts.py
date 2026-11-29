@@ -126,6 +126,62 @@ def add(m, file_id: int, field: str, signature: str, cands: list[dict], rec: dic
     return cur.lastrowid
 
 
+# -- write failures (a photo whose ID couldn't be written) -----------------------------------------
+WRITE_EXCLUDED = "17-write-failed"
+PNG_FROM = {"bmp", "tif", "tiff", "gif"}
+
+
+def write_cause(ext: str, msg: str) -> tuple[str, str]:
+    """(key, words) for why a write failed - photos with the same file type and key are 'similar'."""
+    low = (msg or "").lower()
+    if "didn't read back" in low:
+        return "readback", "the ID didn't read back from the written copy"
+    if "doesn't open" in low:
+        return "noopen", "the written copy doesn't open"
+    if ext == "bmp":
+        return "format", "BMP files can't hold metadata"
+    if low.startswith("exiftool") or "weren't updated" in low:
+        return "exiftool", "exiftool couldn't write into it"
+    return "other", (msg or "unknown")[:80]
+
+
+def write_options(path: str | None, ext: str) -> list[dict]:
+    opts = [{"key": "exclude", "source": "Exclude", "note": f"move it to sorted/excluded/{WRITE_EXCLUDED}"},
+            {"key": "corrupt", "source": "Mark corrupt", "note": "move it to sorted/excluded/10-corrupt"}]
+    if ext in PNG_FROM and path and meta.frame_count(path) == 1:
+        opts.append({"key": "png", "source": "Convert to PNG and continue",
+                     "note": "lossless, same pixels; the original goes to the excluded folder"})
+    opts += [{"key": "sidecar", "source": "Use an .xmp sidecar and continue",
+              "note": "the file stays as it is, with its ID in <name>.xmp beside it"},
+             {"key": "retry", "source": "Retry", "note": "write the ID again (after a fix)"}]
+    return opts
+
+
+def add_write(m, file_id: int, path: str | None, ext: str, msg: str) -> int | None:
+    """A 'write' conflict for a photo whose ID couldn't be written, unless one is already waiting."""
+    if m.db.execute("SELECT 1 FROM conflicts WHERE file_id=? AND field='write' AND status='pending'",
+                    (file_id,)).fetchone():
+        return None
+    key, words = write_cause(ext, msg)
+    return add(m, file_id, "write", f"write|{ext}|{key}", write_options(path, ext),
+               {"why": words, "message": (msg or "")[:300], "info": True})
+
+
+def seed_write(m) -> int:
+    """Put every photo still in 'error' after a failed ID write on the Conflicts tab (once; skips those there)."""
+    rows = m.db.execute(
+        "SELECT f.id, f.current_path, f.ext, (SELECT detail FROM events e WHERE e.file_id=f.id AND "
+        "e.action='write-failed' ORDER BY e.id DESC LIMIT 1) AS msg FROM files f WHERE f.status='error' AND "
+        "EXISTS (SELECT 1 FROM events e WHERE e.file_id=f.id AND e.action='write-failed') AND NOT EXISTS "
+        "(SELECT 1 FROM conflicts c WHERE c.file_id=f.id AND c.field='write' AND c.status='pending')").fetchall()
+    n = 0
+    for r in rows:
+        if add_write(m, r["id"], r["current_path"], (r["ext"] or "").lower(), r["msg"] or ""):
+            n += 1
+    m.db.commit()
+    return n
+
+
 # -- reading ----------------------------------------------------------------------------------
 def listing(db, status: str = "pending", field: str = "", limit: int = 50, offset: int = 0) -> dict:
     where, params = ["c.status=?"], [status]
@@ -170,6 +226,8 @@ def resolve(m, tools, conflict_id: int, choice: str, apply_similar: bool = False
         raise ValueError(f"No conflict {conflict_id}")
     if first["status"] != "pending":
         raise ValueError("That conflict has already been resolved")
+    if first["field"] == "write":
+        raise ValueError("Write failures are resolved by phase 2 (resolve_write)")
     if _pick(first, choice) is None:
         raise ValueError(f"'{choice}' isn't one of this conflict's values")
     todo = [first]

@@ -8,6 +8,9 @@ import subprocess
 
 TAGS = ("-Make", "-Model", "-DateTimeOriginal", "-CreateDate", "-ImageWidth", "-ImageHeight")
 READ_ARGS = ("-j", "-fast2")
+# Formats whose metadata can sit after the image data (e.g. a GIF with a comment or several frames keeps its XMP
+# after them): -fast2 stops reading before it, so these are always read in full.
+FULL_READ_EXT = {"gif", "png", "apng", "webp"}
 
 
 def available(exe: str = "exiftool") -> bool:
@@ -21,8 +24,10 @@ class ExifTool:
     for writing tags.
     """
 
-    def __init__(self, exe: str = "exiftool", read: bool = True):
-        common = list(READ_ARGS) if read else []
+    def __init__(self, exe: str = "exiftool", read: bool = True, fast: bool = True):
+        self.exe, self.fast = exe, read and fast
+        self._full: ExifTool | None = None  # a second reader without -fast2, started when first needed
+        common = (list(READ_ARGS) if fast else ["-j"]) if read else []
         self.proc = subprocess.Popen(
             [exe, "-stay_open", "True", "-@", "-", "-common_args", *common, "-charset", "filename=utf8"],
             stdin=subprocess.PIPE,
@@ -47,6 +52,10 @@ class ExifTool:
         """Return a dict of the tags for one file ({} if exiftool can't read it)."""
         if "\n" in path or "\r" in path:
             return {}
+        if self.fast and path.rsplit(".", 1)[-1].lower() in FULL_READ_EXT:
+            if self._full is None:
+                self._full = ExifTool(self.exe, read=True, fast=False)
+            return self._full.read(path, tags)
         out = self._execute(list(tags) + [path])
         if not out.strip():
             return {}
@@ -74,6 +83,9 @@ class ExifTool:
         return ok, " ".join(out.split())[:300]
 
     def close(self) -> None:
+        if self._full is not None:
+            self._full.close()
+            self._full = None
         try:
             self.proc.stdin.write(b"-stay_open\nFalse\n")
             self.proc.stdin.flush()

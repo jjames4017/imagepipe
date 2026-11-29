@@ -153,6 +153,13 @@
           <button class="b danger" data-job="phase2-run">Run batch - moves files</button>
           <button class="b" data-job="phase2-ready-check">Ready check</button>
         </div>
+        <p class="sub">Pixel duplicates of animated or multi-page files used to be matched on their first frame only.
+          The recheck compares every frame; copies that turn out different go back to where they came from and the next
+          <b>Run batch</b> picks them up again.</p>
+        <div class="row">
+          <button class="b" data-job="phase2-recheck-dry">Recheck pixel duplicates (dry run)</button>
+          <button class="b danger" data-job="phase2-recheck">Recheck pixel duplicates - moves files</button>
+        </div>
         <h2 style="margin-top:16px">Phase 3</h2>
         <p class="sub">Classify (screenshots, memes, documents), similar duplicates and RAW working copies, for batches
           phase 2 has finished. Needs imagepipe-ml (Settings &gt; External tools). Run the dry run first: nothing moves,
@@ -255,9 +262,10 @@
       <h2>Conflicts</h2>
       <p class="sub">Dates and locations that disagree between copies of a photo, or between a photo and its Google
         Takeout file. Nothing is written for that field until you pick a value; the photo waits as pending meanwhile.
-        A location recommendation is only ever a suggestion.</p>
+        A location recommendation is only ever a suggestion. <b>Write failed</b>: photos whose ID couldn't be written
+        into the file - pick what to do with each (or with all similar ones: same file type, same cause).</p>
       <div class="row">
-        <select id="cf-field"><option value="">dates and locations</option><option value="date">dates</option><option value="gps">locations</option></select>
+        <select id="cf-field"><option value="">everything</option><option value="date">dates</option><option value="gps">locations</option><option value="write">write failed</option></select>
         <select id="cf-status"><option value="pending">waiting</option><option value="resolved">resolved</option></select>
         <span class="muted" id="cf-count"></span><span class="msg" id="cf-msg"></span>
       </div>
@@ -390,6 +398,9 @@ $$("[data-job]").forEach(b => b.onclick = async () => {
       "?\n\nIt MOVES that batch's photos from sorted/ into imagepipe/processing/, writes the ID into each kept file " +
       "(a checked copy is swapped in; RAW files get a sidecar), and moves exact duplicates and photos that don't decode " +
       "to sorted/excluded/.")) return;
+  if (kind === "phase2-recheck" && !confirm("Recheck pixel duplicates?\n\nCopies of animated or multi-page files that " +
+      "differ from their keeper on any frame are MOVED from sorted/excluded/02-pixel-dup back to where they came from, " +
+      "to be picked up by the next Run batch. Run the dry run first to see the list.")) return;
   if (kind === "triage-apply") {
     await loadMeta();
     options.limit = $("#t-limit").value;
@@ -548,31 +559,34 @@ $("#pdf-projects-load").onclick = async () => {
 
 // ---------- conflicts
 let cfOff = 0; const CF_PAGE = 25;
-const valText = c => c.date ? c.date + (c.offset || "") : (c.lat !== undefined ? `${Number(c.lat).toFixed(6)}, ${Number(c.lon).toFixed(6)}` : "");
+const valText = c => c.note !== undefined ? c.note : c.date ? c.date + (c.offset || "") : (c.lat !== undefined ? `${Number(c.lat).toFixed(6)}, ${Number(c.lon).toFixed(6)}` : "");
+const CF_TITLE = {date: "Date / time", gps: "Location", write: "Write failed"};
 const mapLink = c => c.lat !== undefined ? ` <a target="_blank" rel="noopener" href="https://www.openstreetmap.org/?mlat=${c.lat}&mlon=${c.lon}#map=15/${c.lat}/${c.lon}">map</a>` : "";
 async function loadConflicts(off) {
   cfOff = Math.max(0, off);
   const q = new URLSearchParams({field: $("#cf-field").value, status: $("#cf-status").value, offset: cfOff, limit: CF_PAGE});
   const r = await api("/api/conflicts?" + q);
   const p = r.pending || {};
-  $("#cf-count").textContent = `${r.total.toLocaleString()} shown - waiting: ${(p.date || 0).toLocaleString()} dates, ${(p.gps || 0).toLocaleString()} locations`;
+  $("#cf-count").textContent = `${r.total.toLocaleString()} shown - waiting: ${(p.date || 0).toLocaleString()} dates, ${(p.gps || 0).toLocaleString()} locations, ${(p.write || 0).toLocaleString()} write failed`;
   $("#cf-list").innerHTML = r.rows.map(c => {
     const ids = [...new Set([c.file_id, ...c.candidates.map(x => x.file_id).filter(Boolean)])];
     const thumbs = ids.map(id => `<figure><img loading="lazy" src="/api/thumb?file_id=${id}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{textContent:'(no preview)'}))">
       ${id === c.file_id ? "kept copy" : "other copy"}</figure>`).join("");
     const rec = c.recommended;
     const pending = c.status === "pending";
-    const btn = key => pending ? `<button class="b" data-pick="${c.id}" data-key="${esc(key)}">Use this</button>` : "";
-    const rows = c.candidates.map(x => `<tr><td>${esc(x.source)}</td><td><code>${esc(valText(x))}</code>${mapLink(x)}</td><td>${btn(x.key)}</td></tr>`).join("") +
-      (rec ? `<tr class="recrow"><td><b>Recommended</b><div class="muted">${esc(rec.why || "")}</div></td>
+    const write = c.field === "write";
+    const btn = key => pending ? `<button class="b" data-pick="${c.id}" data-key="${esc(key)}">${write ? "Do this" : "Use this"}</button>` : "";
+    const rows = c.candidates.map(x => `<tr><td>${esc(x.source)}</td><td>${write ? esc(valText(x)) : `<code>${esc(valText(x))}</code>`}${mapLink(x)}</td><td>${btn(x.key)}</td></tr>`).join("") +
+      (write ? `<tr class="recrow"><td><b>Why</b></td><td colspan="2">${esc((rec || {}).why || "")}<div class="muted"><code>${esc((rec || {}).message || "")}</code></div></td></tr>` :
+      rec ? `<tr class="recrow"><td><b>Recommended</b><div class="muted">${esc(rec.why || "")}</div></td>
         <td><code>${esc(valText(rec))}</code>${mapLink(rec)}${rec.confidence !== undefined ? ` <span class="pill">${rec.confidence}% confidence</span>` : ""}</td>
         <td>${btn("recommended")}</td></tr>` : `<tr><td colspan="3" class="muted">No recommendation${c.field === "gps" ? " (no photos from the same camera within an hour have a location)" : ""}.</td></tr>`);
     return `<div class="conf"><div class="row" style="justify-content:space-between">
-        <b>${c.field === "date" ? "Date / time" : "Location"} - ${esc(c.pipeline_id || "")}</b>
+        <b>${CF_TITLE[c.field] || c.field} - ${esc(c.pipeline_id || "")}</b>
         <span class="muted">batch ${esc(c.batch || "")}</span></div>
       <div class="path muted">${esc(c.current_path || "")}</div>
       <div class="thumbs">${thumbs}</div>
-      <table><thead><tr><th>Source</th><th>Value</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+      <table><thead><tr><th>${write ? "Option" : "Source"}</th><th>${write ? "What it does" : "Value"}</th><th></th></tr></thead><tbody>${rows}</tbody></table>
       ${pending ? (c.similar ? `<label class="inline" style="margin-top:6px"><input type="checkbox" data-similar="${c.id}">
         apply this choice to all ${c.similar.toLocaleString()} similar conflict(s) too</label>`
         : `<div class="muted" style="margin-top:6px">No similar conflicts.</div>`)
@@ -581,11 +595,11 @@ async function loadConflicts(off) {
   }).join("") || `<p class="muted">No conflicts ${$("#cf-status").value === "pending" ? "waiting" : "resolved yet"}.</p>`;
   $$("[data-pick]").forEach(b => b.onclick = async () => {
     const id = Number(b.dataset.pick), similar = $(`[data-similar="${id}"]`)?.checked;
-    if (similar && !confirm("Write this choice into this photo and every similar one?")) return;
+    if (similar && !confirm("Do this for this photo and every similar one?")) return;
     $$("[data-pick]").forEach(x => x.disabled = true);
     try {
       const res = await api("/api/conflicts/resolve", {id, choice: b.dataset.key, apply_similar: !!similar});
-      showMsg($("#cf-msg"), `Written into ${res.resolved} photo(s)` + (res.skipped ? `, ${res.skipped} skipped (no such value)` : "") +
+      showMsg($("#cf-msg"), `Done for ${res.resolved} photo(s)` + (res.skipped ? `, ${res.skipped} skipped (option not available for them)` : "") +
         (res.failed.length ? ` - ${res.failed.length} failed: ${res.failed.map(f => f.why).join("; ")}` : ""), !res.failed.length);
     } catch (e) { showMsg($("#cf-msg"), e.message, false); }
     loadMeta(); loadConflicts(cfOff);

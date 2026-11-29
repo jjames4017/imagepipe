@@ -18,7 +18,7 @@ There is **no login**: keep it on your LAN.
 | Plan review | Every file the last triage plan placed - from, to, bucket, rule, date and smartname and where each came from - filterable by bucket and rule, and searchable. Nothing here has moved yet |
 | Files | Search the files triage has placed and move them to another triage destination - see [Moving files by hand](stages/triage.md#moving-files-by-hand-files-tab) |
 | Review | Phase 3's calls that need you, and the last dry run's list (read-only, each marked automatic or review) - see [Phase 3](stages/phase3.md#dry-run-and-review) |
-| Conflicts | Dates/times (time zone included) and locations that disagree, from phase 2 - see [Conflicts](#conflicts). The tab shows how many are waiting |
+| Conflicts | Dates/times (time zone included) and locations that disagree, and photos whose ID couldn't be written, from phase 2 - see [Conflicts](#conflicts). The tab shows how many are waiting |
 | Actions | Everything triage has done, newest first, filterable and searchable (the same as `actions.csv`) |
 | Reports | Every report and log, to read in the page or download, and the JPEG/PNG working copies from `imagepipe layered render` (click to view the picture). **Delete** next to each removes that file; **Delete all logs** removes every log and report listed. Both ask first and are refused while a job is running. The audit trail (`actions.csv`) and the triage database are always kept, and folders left empty are removed |
 | Settings | Every setting in the config file, as a form or as raw YAML. Triage shows the filestack folder read-only (it comes from `IMAGEPIPE_FILESTACK` in the compose file) and the **Categories** list: each category's extensions and the pipeline that picks it up, or none. **External tools**: the address (and login or API key) of ScanSplitter, PhotoPrism, Immich, A-Eye, digiKam, imagepipe-ml and Ollama, each with a **Test** button |
@@ -120,3 +120,10 @@ The value is written into the photo with the same safe write as stage 2 (a copy
 is written and checked, then swapped in; RAW files get their sidecar). The photo
 waits as `pending-conflict` until every conflict for it is resolved; the run
 carries on with the other photos meanwhile.
+
+**Write failed** cards (filter: *write failed*) are photos whose ID couldn't be
+written. Each shows why and exiftool's message, and the options **Exclude**,
+**Mark corrupt**, **Convert to PNG and continue** (BMP, TIFF, single-frame GIF),
+**Use an .xmp sidecar and continue** and **Retry**, each with **Do this**.
+"Similar" means the same file type and cause. These move files, so they wait
+while a job is running. See [Phase 2](stages/phase2.md#write-failures).

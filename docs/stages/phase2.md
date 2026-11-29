@@ -22,9 +22,10 @@ to the **Conflicts** tab. Stage 3 (PDFs) is triage's
 | `imagepipe phase2 run --count N` / `--all` | The same for N batches, or every waiting batch, one after another; one notification at the end | **Yes - moves and writes files** |
 | `imagepipe phase2 status` | Batches, photos by status, conflicts waiting | No |
 | `imagepipe phase2 ready-check [--batch NAME]` | What each photo still needs before the library (a CSV report) | No |
+| `imagepipe phase2 recheck-pixel-dups [--dry-run]` | Re-checks pixel duplicates of animated / multi-page files on every frame (see below) | **Yes - moves files** (not with `--dry-run`) |
 
 Run tab: **Phase 2** - *Find photos, make batches*, *Run batch - moves files*
-(asks first) and *Ready check*, with an optional batch name and **Number of
+(asks first), *Ready check* and *Recheck pixel duplicates* (dry run, and one that moves files), with an optional batch name and **Number of
 batches** (a number, or `all`; empty = 1). Every step shows
 live progress; **Pause** and **Stop** work as for any job. A stopped run keeps
 everything done and the next run carries on with the same batch.
@@ -58,7 +59,9 @@ walked once, before the first batch.
       `reentry-changed`. No ID: a new one.
     - SHA-256 of the file and of its decoded pixels. Decoding the whole image is
       the **decode check**: a photo that doesn't decode goes to
-      `excluded/10-corrupt`. (RAW files aren't decoded here.)
+      `excluded/10-corrupt`. (RAW files aren't decoded here.) For animated GIF,
+      PNG or WebP files and multi-page TIFFs every frame is hashed, so two files
+      that only start the same aren't duplicates (#91).
     - A wrong extension is corrected (a PNG called `.jpg` becomes `.png`).
     - Flags: **orientation** (a rotation tag that isn't a valid value) and
       **low-res** (long edge under `low_res_pixels`).
@@ -79,6 +82,9 @@ walked once, before the first batch.
    a copy is written, it must open and read the ID back, and only then replaces
    the original (keeping its modified time). **RAW files are never written**:
    they get a sidecar `<name>.<ext>.xmp` (digiKam's name for it). The photo is
+   If the ID can't be written (a BMP can't hold metadata, or exiftool refuses a
+   damaged file) the photo stays where it is with status `error` and goes on the
+   Conflicts tab as **Write failed** - see [below](#write-failures). The photo is
    renamed by the `phase2.file_name` template - by default just its ID,
    `<ID>.<ext>`; the template always starts with `{id}` and can add tokens such
    as `{date}`, `{time}`, `{original}`, `{camera}`, `{place}` (see
@@ -99,6 +105,38 @@ Every excluded file is renamed `<ID>_<name>` (the name helps when reviewing), ke
 a row in `<reports_dir>/excluded.csv`. Each run writes
 `<reports_dir>/phase2/phase2-<batch>-<time>.md`.
 
+## Write failures
+
+A photo whose ID couldn't be written becomes a **Write failed** card on the
+Conflicts tab. Similar cards are those with the same file type and the same
+cause (for example "BMP files can't hold metadata", "the ID didn't read back"),
+so one choice can be applied to all of them. The options:
+
+| Option | What happens |
+|---|---|
+| Exclude | Moved to `excluded/17-write-failed` (a BMP saved as PNG later can be dropped back in) |
+| Mark corrupt | Moved to `excluded/10-corrupt` |
+| Convert to PNG and continue | BMP, TIFF or single-frame GIF only: a lossless PNG with the same pixels (checked) carries on with the photo's ID; the original goes to `excluded/17-write-failed` |
+| Use an .xmp sidecar and continue | The file stays as it is; its ID goes into `<name>.<ext>.xmp` beside it, which travels with it like a RAW's sidecar |
+| Retry | Writes the ID again - for after a fix |
+
+Photos left in `error` by a failed write in an earlier version are put on the
+tab once, the first time the web UI or a phase 2 run starts.
+
+## Recheck pixel duplicates (#91)
+
+Before 0.9.1 the pixel check compared only the first frame, so two different
+animated GIFs (for example Google Photos `MOTION.gif` files) that start with the
+same frame were treated as duplicates. **Recheck pixel duplicates** re-hashes
+every `02-pixel-dup` copy, and its keeper, where either can hold more than one
+frame (GIF, PNG, WebP, TIFF). A copy that differs on any frame goes back to the
+folder it came from (with its sidecar), its duplicate entry is removed from the
+keeper, and the next **Run batch** finds it again and gives it a batch of its
+own. Metadata merged into the keeper earlier stays there. The recheck also
+refreshes the stored fingerprint of every kept multi-frame file. The dry run
+lists what would move back; both write
+`<reports_dir>/phase2/recheck-pixel-dups-*.csv`.
+
 ## The extra checks, and what waits for later stages
 
 | Check | Done now | Completed later |
@@ -110,7 +148,7 @@ a row in `<reports_dir>/excluded.csv`. Each run writes
 | Ready check | Runs now on any batch | Run automatically before the library (stage 12) |
 
 The **ready check** lists, per photo: an ID in the manifest, the name and the
-metadata (or RAW sidecar); a date or marked undated; no conflicts waiting and
+metadata (or its sidecar, for RAW files and photos set to use one); a date or marked undated; no conflicts waiting and
 not held; no stray sidecars beside it (a Takeout `.json` or `.aae`, or an `.xmp`
 that isn't its RAW sidecar - Takeout `.json` files stay beside their photo until
 stage 9 merges sidecars); and a format PhotoPrism reads.

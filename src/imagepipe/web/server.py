@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import collections
 import json
+import logging
 import mimetypes
 import os
 import signal
@@ -34,6 +35,8 @@ from imagepipe.progress import FINAL_MARK, parse_line
 from imagepipe.triage.config import FILESTACK_ENV
 from imagepipe.web.schema import SCHEMA
 
+log = logging.getLogger("imagepipe.web")
+
 # Commands the UI may run: id -> (label, argv builder from options)
 JOBS = {
     "catalogue": "Catalogue a source",
@@ -56,6 +59,8 @@ JOBS = {
     "phase2-find": "Phase 2: find photos and make batches",
     "phase2-run": "Phase 2: run batches (stages 1, 2, 4)",
     "phase2-ready-check": "Phase 2: ready check",
+    "phase2-recheck-dry": "Phase 2: recheck pixel duplicates (dry run)",
+    "phase2-recheck": "Phase 2: recheck pixel duplicates (moves files)",
 }
 
 
@@ -121,6 +126,8 @@ def build_argv(job: str, opts: dict) -> list[str]:
         if count and not (count.isdigit() and int(count) > 0):
             raise ValueError("Number of batches must be a whole number above 0, or 'all'")
         return argv + (["--count", count] if count else [])
+    if job in ("phase2-recheck-dry", "phase2-recheck"):
+        return ["phase2", "recheck-pixel-dups"] + (["--dry-run"] if job == "phase2-recheck-dry" else [])
     if job == "phase2-run":
         count = str(opts.get("count") or "").strip().lower()
         if count == "all":
@@ -400,7 +407,28 @@ class App:
         db.row_factory = sqlite3.Row
         return db
 
+    def _seed_write_failures(self) -> None:
+        """Photos left in 'error' by a failed ID write (before 0.9.1) go on the Conflicts tab, once per start."""
+        if getattr(self, "_write_seeded", False):
+            return
+        self._write_seeded = True
+        cfg = self.cfg()
+        if not cfg.manifest.is_file():
+            return
+        from imagepipe.manifest import Manifest
+        from imagepipe.phase2 import conflicts as cf
+
+        try:
+            m = Manifest(cfg.manifest, cfg.tz)
+            try:
+                cf.seed_write(m)
+            finally:
+                m.close()
+        except Exception:  # noqa: BLE001 - a manifest without phase 2 tables yet, or busy: try at the next start
+            log.debug("write-failure seeding skipped", exc_info=True)
+
     def conflicts_pending(self) -> int:
+        self._seed_write_failures()
         try:
             db = self._manifest_ro()
             if db is None:
@@ -429,11 +457,23 @@ class App:
         from imagepipe.phase2.meta import Tools
 
         cfg = self.cfg()
+        cid, choice, similar = int(body.get("id")), str(body.get("choice") or ""), bool(body.get("apply_similar"))
+        m = Manifest(cfg.manifest, cfg.tz)
+        try:
+            row = m.db.execute("SELECT field FROM conflicts WHERE id=?", (cid,)).fetchone()
+        finally:
+            m.close()
+        if row is not None and row[0] == "write":  # a photo whose ID couldn't be written: phase 2 acts on it
+            from imagepipe.phase2.run import resolve_write
+
+            job = self.runner.job
+            if job is not None and job["status"] in ACTIVE:
+                raise RuntimeError("A job is running. Wait for it to finish (or stop it) before moving files.")
+            return resolve_write(cfg, cid, choice, similar)
         m = Manifest(cfg.manifest, cfg.tz)
         tools = Tools()
         try:
-            return cf.resolve(m, tools, int(body.get("id")), str(body.get("choice") or ""),
-                              bool(body.get("apply_similar")))
+            return cf.resolve(m, tools, cid, choice, similar)
         finally:
             tools.close()
             m.close()

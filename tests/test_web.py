@@ -268,6 +268,8 @@ def test_phase2_and_pdf_jobs_argv():
     assert build_argv("phase2-find", {}) == ["phase2", "run", "--find-only"]
     assert build_argv("phase2-run", {"batch": "2015-06"}) == ["phase2", "run", "--batch", "2015-06"]
     assert build_argv("phase2-ready-check", {}) == ["phase2", "ready-check"]
+    assert build_argv("phase2-recheck-dry", {}) == ["phase2", "recheck-pixel-dups", "--dry-run"]
+    assert build_argv("phase2-recheck", {}) == ["phase2", "recheck-pixel-dups"]
     with pytest.raises(ValueError):
         build_argv("phase2-run", {"batch": "../x"})
 
@@ -297,6 +299,31 @@ def test_conflicts_tab_api(tmp_path, monkeypatch):
         app.resolve_conflict({"id": row["id"], "choice": "nope"})
     res = app.resolve_conflict({"id": row["id"], "choice": "takeout"})
     assert res["resolved"] == 1 and app.meta()["conflicts_pending"] == 0
+
+
+def test_write_failed_conflict_via_web(tmp_path, monkeypatch):
+    import shutil as _sh
+
+    if _sh.which("exiftool") is None:
+        pytest.skip("exiftool not installed")
+    from PIL import Image
+    from tests.test_phase2 import make_cfg
+
+    from imagepipe.phase2.run import run_phase2
+
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    images = stack / "sorted" / "images"
+    images.mkdir(parents=True)
+    Image.new("RGB", (40, 30), (9, 9, 9)).save(images / "tile.bmp", "BMP")
+    run_phase2(cfg)
+    app = App(cfg.path)
+    listing = app.conflicts({"field": "write"})
+    assert listing["pending"]["write"] == 1
+    row = listing["rows"][0]
+    assert row["recommended"]["why"] == "BMP files can't hold metadata"
+    res = app.resolve_conflict({"id": row["id"], "choice": "exclude"})
+    assert res["resolved"] == 1 and app.meta()["conflicts_pending"] == 0
+    assert list((stack / "sorted" / "excluded" / "17-write-failed").iterdir())
 
 
 def test_id_prefix_change_keeps_old_prefix_recognised(web):

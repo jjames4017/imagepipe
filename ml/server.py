@@ -47,6 +47,17 @@ class SiglipBackend:
         self.text_cache: dict[tuple, object] = {}
         self.lock = threading.Lock()
 
+    @staticmethod
+    def vector(out):
+        """The feature tensor from get_image_features / get_text_features. Older transformers return the tensor;
+        newer ones return a BaseModelOutputWithPooling whose pooler_output is that same tensor."""
+        if hasattr(out, "norm"):
+            return out
+        pooled = getattr(out, "pooler_output", None)
+        if pooled is None:
+            raise TypeError(f"no feature vector in {type(out).__name__}")
+        return pooled
+
     def gpu(self) -> dict | None:
         if self.device != "cuda":
             return None
@@ -57,7 +68,7 @@ class SiglipBackend:
         if labels not in self.text_cache:
             t = self.processor(text=list(labels), padding="max_length", max_length=64, return_tensors="pt")
             with self.torch.no_grad():
-                emb = self.model.get_text_features(**{k: v.to(self.device) for k, v in t.items()})
+                emb = self.vector(self.model.get_text_features(**{k: v.to(self.device) for k, v in t.items()}))
             self.text_cache[labels] = emb / emb.norm(dim=-1, keepdim=True)
         return self.text_cache[labels]
 
@@ -67,7 +78,7 @@ class SiglipBackend:
             inputs = self.processor(images=images, return_tensors="pt")
             pv = inputs["pixel_values"].to(self.device, self.dtype)
             extra = {k: v.to(self.device) for k, v in inputs.items() if k != "pixel_values"}
-            emb = self.model.get_image_features(pixel_values=pv, **extra)
+            emb = self.vector(self.model.get_image_features(pixel_values=pv, **extra))
             emb = emb / emb.norm(dim=-1, keepdim=True)
             logits = None
             if labels:
