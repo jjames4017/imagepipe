@@ -179,8 +179,10 @@ def page_shaped(width: int | None, height: int | None) -> bool:
 
 
 def photo_regions(path: str) -> int:
-    """How many separate photo-sized areas a page scan holds: rectangles that stand out from the light page
-    (each at least 3% of the page). 2 or more = an album page that needs splitting."""
+    """How many separate photos a page scan holds (2 or more = an album page that needs splitting).
+    The page colour comes from the scan's largest light area (not its border, which prints may run off). Each area
+    that stands out from it counts once if it is a rectangle, like a print; an area made of straight-edged blocks
+    in an L, T or stepped shape is prints touching each other and counts as at least two."""
     try:
         import cv2
         import numpy as np
@@ -188,24 +190,42 @@ def photo_regions(path: str) -> int:
         return 0
     im = np.array(load(path, 1024).convert("L"))
     h, w = im.shape[:2]
-    border = np.concatenate([im[:8].ravel(), im[-8:].ravel(), im[:, :8].ravel(), im[:, -8:].ravel()])
-    bg = float(np.median(border))
-    if bg < 150:  # not a light page (a dark scanner lid, a photo filling the bed): don't guess
+    page = float(w * h)
+    light = float(np.percentile(im, 92))
+    if light < 170:  # no light paper showing (a dark lid, a photo filling the bed): don't guess
+        return 0
+    bg = float(np.median(im[im >= light - 15]))
+    if (im >= bg - 25).mean() < 0.08:  # hardly any empty paper
         return 0
     blur = cv2.GaussianBlur(im, (5, 5), 0)
     mask = (blur < bg - 25).astype(np.uint8) * 255
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))  # small: keeps the gaps between prints
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    page = float(w * h)
     n = 0
     for c in contours:
         x, y, cw, ch = cv2.boundingRect(c)
-        area = cw * ch
-        if area < 0.03 * page or area > 0.9 * page:
+        box = float(cw * ch)
+        if box < 0.03 * page:
             continue
-        if cv2.contourArea(c) / area >= 0.8:  # rectangular, like a print
+        fill = cv2.contourArea(c) / box
+        if fill >= 0.85:  # one rectangle: a print (or one document)
             n += 1
+        elif box >= 0.10 * page and fill >= 0.35 and _blocky(c, cv2, np):
+            n += 2  # prints touching: an L/T/stepped outline made of straight, square edges
     return n
+
+
+def _blocky(c, cv2, np) -> bool:
+    """An outline of 6-12 corners whose edges all run (nearly) level or upright - several prints side by side,
+    not one photo with a bite out of it."""
+    approx = cv2.approxPolyDP(c, 0.012 * cv2.arcLength(c, True), True).reshape(-1, 2)
+    if not 6 <= len(approx) <= 12:
+        return False
+    for a, b in zip(approx, np.roll(approx, -1, axis=0)):
+        dx, dy = abs(float(b[0] - a[0])), abs(float(b[1] - a[1]))
+        if min(dx, dy) > 0.12 * max(dx, dy, 1.0):  # more than ~7 degrees off level/upright
+            return False
+    return True
 
 
 # -- imagepipe-ml -------------------------------------------------------------------------------

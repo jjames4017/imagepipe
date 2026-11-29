@@ -495,11 +495,15 @@ class Phase3(Phase2):
                 if m is not None:
                     o = m["other"]
                     (keep, kmd), (lose, lmd) = self.keeper_of(r, o)
-                    why = "better copy (size, format, metadata)"
+                    why = "the better copy (size, format, metadata)"
                     if m.get("shows_more") is not None and m["shows_more"] != keep["id"]:
                         (keep, kmd), (lose, lmd) = (lose, lmd), (keep, kmd)
                     if m.get("shows_more") is not None:
                         why = "shows more of the scene"
+                    kp, lp = (ft.page_shaped(x["width"], x["height"]) for x in (keep, lose))
+                    if m["kind"] == "crop" and kp and not lp:  # a photo isn't 'cut from' a page scan: keep the photo
+                        (keep, kmd), (lose, lmd) = (lose, lmd), (keep, kmd)
+                        why = "the photo itself, not a page scan holding it"
                     if o["status"] == "excluded":  # a small photo waiting in 09: the bigger one wins
                         (keep, kmd), (lose, lmd) = ((r, md), (o, meta.read_meta(self.tools.r, o["current_path"])))
                         why = "the bigger copy"
