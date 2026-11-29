@@ -30,7 +30,7 @@ import yaml
 
 from imagepipe import __version__
 from imagepipe.config import ConfigError, load_config
-from imagepipe.progress import parse_line
+from imagepipe.progress import FINAL_MARK, parse_line
 from imagepipe.triage.config import FILESTACK_ENV
 from imagepipe.web.schema import SCHEMA
 
@@ -170,7 +170,7 @@ class JobRunner:
                 raise RuntimeError("A job is already running. Wait for it or stop it first.")
             self.seq += 1
             job_id = f"{datetime.now():%Y%m%d-%H%M%S}-{self.seq}"
-            env = dict(os.environ, PYTHONUNBUFFERED="1", IMAGEPIPE_PROGRESS_INTERVAL="1")
+            env = dict(os.environ, PYTHONUNBUFFERED="1", IMAGEPIPE_PROGRESS_INTERVAL="1", IMAGEPIPE_WEB_JOB="1")
             cmd = [sys.executable, "-m", "imagepipe", "-c", str(self.config_path), *argv]
             # its own process group, so pause/resume reach the job's worker processes and exiftool too
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
@@ -235,7 +235,7 @@ class JobRunner:
         with self.lock:
             # the last value of each progress bar goes into the log
             job["progress"].pop(STARTING, None)
-            job["lines"].extend(job["progress"].values())
+            job["lines"].extend(v for k, v in job["progress"].items() if k not in job.get("logged", set()))
             job["returncode"] = rc
             job["status"] = {0: "finished", 130: "interrupted"}.get(rc, "failed")
             job["finished"] = datetime.now().isoformat(timespec="seconds")
@@ -254,15 +254,22 @@ class JobRunner:
         if not line:
             return
         with self.lock:
+            final = line.endswith(FINAL_MARK)
+            line = line.rstrip(FINAL_MARK)
             if line.startswith("[") and "]" in line:
                 label = line[1:line.index("]")]
                 prog = job["progress"]
                 prog.pop(STARTING, None)
+                logged = job.setdefault("logged", set())
                 if label not in prog and prog:
                     # a new progress bar: the earlier ones are finished - keep their last line in the log
-                    job["lines"].extend(prog.values())
+                    job["lines"].extend(v for k, v in prog.items() if k not in logged)
                     prog.clear()
+                    logged.clear()
                 prog[label] = line
+                if final:  # a finished bar goes into the log now, so later lines come after it (it stays shown)
+                    job["lines"].append(line)
+                    logged.add(label)
             else:
                 job["lines"].append(line)
                 if len(job["lines"]) > 5000:

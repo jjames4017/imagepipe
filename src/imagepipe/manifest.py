@@ -193,6 +193,8 @@ class Manifest:
         self.db.executescript(SCHEMA_V2)
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_files_batch ON files (batch, status)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_files_pixel ON files (pixel_hash)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_files_sha_written ON files (sha256_written)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_files_pid ON files (pipeline_id)")
         self.db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         self.db.commit()
 
