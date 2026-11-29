@@ -17,11 +17,16 @@ unsure about.
 Signals, cheapest first:
 
 1. File clues - "Screenshot" in the name, an exact phone/computer screen size with
-   no camera, camera EXIF (makes a non-photo call less sure).
+   no camera, camera EXIF (makes a non-photo call less sure). A **scanner's** make
+   and model in the EXIF (Epson Perfection, CanoScan, HP Scanjet, ScanSnap, Coolscan
+   and so on) doesn't count as a camera (#96).
 2. The image model's scores for: photograph, scanned old print, photo-album page
    with handwritten captions (all count as **photo**), screenshot, meme, graphic,
    document/letter/receipt, ID card or passport (document).
 3. OCR (Tesseract) for document calls - many words support it, almost none weaken it.
+   A document call with **OCR words** (`ocr_words`, 20) or more words read is at
+   least as sure as **Not a photo: automatic at or above** (`classify_auto`, 90 %)
+   (#95) - it still goes to review if it carries your work.
 4. Ollama, for calls below **Not a photo: unsure below** (`classify_review`).
 
 | Call | Goes to | When |
@@ -51,9 +56,18 @@ in the same run, and small photos waiting in `09-small-no-match`):
 | below | different photos |
 
 The better copy is chosen as in stage 4: pixel count, format, metadata, file size;
-on a tie the one with faces wins. Shots of one burst (same camera, within 5 s) are
+on a tie the one with faces wins. For a **crop**, the copy that shows **more of the
+scene** (the one the other is cut from) is kept, even if it has fewer pixels; the
+review card says why and notes when the kept copy has fewer pixels (#94). Shots of one burst (same camera, within 5 s) are
 never duplicates of each other. Within a batch the biggest photos are checked
 first, so a smaller copy finds its original.
+
+**Album pages** (#93) - a big, page-shaped scan (A4, Letter, 8x10 or 4:3, long
+edge 2,400 px or more) with two or more separate prints on a light page - aren't
+compared with other photos as duplicates or crops, and nothing is compared with
+them. Each goes to review as **Album page?**: **Yes** keeps it and flags it
+`album-page` (for splitting, e.g. with ScanSplitter, later); **Not an album page**
+keeps it as an ordinary photo and it isn't asked again.
 
 **Small photos** (long edge below phase 2's `low_res_pixels`) with no bigger match
 move to `excluded/09-small-no-match` (review if they carry your work). They stay
@@ -82,7 +96,9 @@ repeat that work.
 **A real run** applies the automatic decisions; the rest wait on the Review tab
 (*waiting for you*) and never hold a batch up. There, **Accept** does what was
 proposed and **Reject** keeps the photo where it is (for a duplicate or crop: keeps
-both). Deciding is refused while a job is running.
+both). Duplicates and crops also have **Keep the other one instead**: the copy shown
+as "would move" is kept, and the other one's metadata is merged into it before it
+moves to `08-size-dup`. Deciding is refused while a job is running.
 
 ## Commands
 
