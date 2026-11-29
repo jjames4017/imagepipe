@@ -403,3 +403,26 @@ def test_album_pages_are_flagged_not_crops(tmp_path, monkeypatch):
         assert {f for _i, f in flags} == {"album-page", "not-album-page"}
     finally:
         fake.close()
+
+
+def test_album_page_with_touching_prints_off_the_edge(tmp_path):
+    """Prints touching each other and running off the page edge (seen 30 Nov, pp-1999-01) - still an album page;
+    a single document in a corner, or one photo with a white sky, isn't."""
+    page = Image.new("RGB", (2480, 3508), (248, 248, 246))
+    page.paste(picture(61, size=(1240, 1754)), (0, 0))
+    page.paste(picture(62, size=(1200, 1754)), (1240, 0))
+    page.paste(picture(63, size=(1240, 1754)), (0, 1754))
+    page.save(tmp_path / "l.jpg", quality=92)
+    assert ft.photo_regions(str(tmp_path / "l.jpg")) >= 2
+    doc = Image.new("RGB", (2480, 3508), (250, 250, 250))
+    doc.paste(Image.new("RGB", (850, 1250), (200, 170, 130)), (0, 0))
+    doc.save(tmp_path / "doc.jpg", quality=92)
+    assert ft.photo_regions(str(tmp_path / "doc.jpg")) == 1
+    one = Image.new("RGB", (2480, 3508), (248, 248, 246))
+    photo = picture(64, size=(1800, 1300))
+    photo.paste(Image.new("RGB", (1800, 300), (236, 236, 236)), (0, 0))   # white sky along its top
+    one.paste(photo, (200, 200))
+    one.save(tmp_path / "one.jpg", quality=92)
+    assert ft.photo_regions(str(tmp_path / "one.jpg")) < 2
+    picture(65, size=(2480, 3508)).save(tmp_path / "full.jpg", quality=92)
+    assert ft.photo_regions(str(tmp_path / "full.jpg")) < 2

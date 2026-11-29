@@ -629,7 +629,7 @@ async function loadReviews(off) {
       : it.kind === "small" ? `long edge ${d.long_edge}px${d.human_work ? " - has your work" : ""}`
       : it.kind === "album" ? `${d.regions} photos on one ${esc(d.size || "")} scan - it isn't compared with other photos as a duplicate`
       : `image model ${d.emb}% / hash ${d.hash}%${d.crop !== undefined ? ` / crop match ${d.crop}%` : ""}` +
-        (d.why_keep ? `<div class="muted">Kept copy chosen because it ${d.why_keep === "shows more of the scene" ? "shows more of the scene" : "is the " + esc(d.why_keep)}` +
+        (d.why_keep ? `<div class="muted">Kept copy chosen because it ${d.why_keep === "shows more of the scene" ? "shows more of the scene" : "is " + esc(d.why_keep)}` +
           `${d.fewer_pixels ? " - note: it has fewer pixels than the other" : ""}</div>` : "");
     const tag = it.dry ? `<span class="pill">${it.auto ? "would be automatic" : "would go to review"}</span>` :
       it.status !== "pending" ? `<span class="pill">${esc(it.status)}</span>` : "";

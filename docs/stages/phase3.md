@@ -58,12 +58,15 @@ in the same run, and small photos waiting in `09-small-no-match`):
 The better copy is chosen as in stage 4: pixel count, format, metadata, file size;
 on a tie the one with faces wins. For a **crop**, the copy that shows **more of the
 scene** (the one the other is cut from) is kept, even if it has fewer pixels; the
-review card says why and notes when the kept copy has fewer pixels (#94). Shots of one burst (same camera, within 5 s) are
+review card says why and notes when the kept copy has fewer pixels (#94). A
+page-shaped scan is never kept over an ordinary photo in a crop pair - the photo is. Shots of one burst (same camera, within 5 s) are
 never duplicates of each other. Within a batch the biggest photos are checked
 first, so a smaller copy finds its original.
 
 **Album pages** (#93) - a big, page-shaped scan (A4, Letter, 8x10 or 4:3, long
-edge 2,400 px or more) with two or more separate prints on a light page - aren't
+edge 2,400 px or more) with two or more prints on a light page - prints may touch
+each other (an L, T or stepped outline counts as several) and run off the page edge -
+aren't
 compared with other photos as duplicates or crops, and nothing is compared with
 them. Each goes to review as **Album page?**: **Yes** keeps it and flags it
 `album-page` (for splitting, e.g. with ScanSplitter, later); **Not an album page**
