@@ -286,3 +286,120 @@ def test_raw_pair_and_raw_without_preview(tmp_path, monkeypatch):
         assert len(moved) == 1 and moved[0].with_name(moved[0].name + ".xmp").exists()   # its sidecar went too
     finally:
         fake.close()
+
+
+def test_scanner_is_not_a_camera():
+    assert ft.is_scanner("EPSON", "Perfection V600")
+    assert ft.is_scanner("Hewlett-Packard", "HP Scanjet G4050")
+    assert ft.is_scanner("Canon", "CanoScan LiDE 300")
+    assert ft.is_scanner("NIKON", "LS-5000 COOLSCAN V ED")
+    assert not ft.is_scanner("Canon", "Canon EOS 5D Mark II")
+    assert not ft.is_scanner("Apple", "iPhone 12")
+    assert not ft.is_scanner(None, None)
+
+
+@needs_exiftool
+def test_documents_with_words_are_sure_and_scanners_arent_cameras(tmp_path, monkeypatch):
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    def words(path):  # the form is 1200 wide, the scan 1300
+        with Image.open(path) as im:
+            return 50 if im.width == 1200 else 8
+
+    monkeypatch.setattr(ft, "ocr_words", words)
+    try:
+        img = stack / "sorted" / "images" / "s"
+        save(picture(21, mark=(0, 0, 255)), img / "form.jpg", model="Canon EOS 5D")      # camera EXIF, 50 words
+        save(picture(22, size=(1300, 975), mark=(0, 0, 255)), img / "scan.jpg", model="Perfection V600")
+        run_phase2(cfg)
+        run_phase3(cfg, dry_run=True)
+        items = {Path(i["file"]["current_path"]).stem: i for i in list_reviews(cfg, "dry")["items"]}
+        form = next(i for i in items.values() if "50 words" in i["detail"]["how"])
+        assert form["auto"] and form["detail"]["confidence"] >= 90                         # #95
+        scan = next(i for i in items.values() if "scanned" in i["detail"]["how"])
+        assert "has camera EXIF" not in scan["detail"]["how"]                               # #96
+    finally:
+        fake.close()
+
+
+def detailed(seed: int, size=(1600, 1200)) -> Image.Image:
+    """Lots of edges and corners, so feature matching has something to hold on to."""
+    from PIL import ImageDraw
+
+    rng = np.random.default_rng(seed)
+    im = Image.new("RGB", size, (128, 128, 128))
+    d = ImageDraw.Draw(im)
+    for _ in range(600):
+        x, y = int(rng.integers(0, size[0])), int(rng.integers(0, size[1]))
+        w, h = int(rng.integers(10, 90)), int(rng.integers(10, 90))
+        d.rectangle([x, y, x + w, y + h], fill=tuple(int(v) for v in rng.integers(0, 255, 3)))
+    return im
+
+
+def test_crop_relation_says_which_shows_more(tmp_path):
+    full = detailed(31)
+    full.save(tmp_path / "full.jpg", quality=95)
+    full.crop((400, 300, 1200, 900)).save(tmp_path / "cut.jpg", quality=95)                      # 800x600 cut out
+    full.crop((400, 300, 1200, 900)).resize((2400, 1800)).save(tmp_path / "cut-big.jpg", quality=95)
+    cm, scene = ft.crop_relation(str(tmp_path / "cut.jpg"), str(tmp_path / "full.jpg"))
+    assert cm >= 50 and scene is not None and scene < 0.95                       # the big one shows more
+    full.resize((1200, 900)).save(tmp_path / "full-small.jpg", quality=95)
+    cm, scene = ft.crop_relation(str(tmp_path / "full-small.jpg"), str(tmp_path / "cut-big.jpg"))
+    assert cm >= 50 and scene is not None and scene > 1.05                       # the small one shows more
+
+
+@needs_exiftool
+def test_keep_the_other_one_instead(tmp_path, monkeypatch):
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    cfg.phase3.auto_similarity = 101.0          # every duplicate goes to review
+    try:
+        img = stack / "sorted" / "images" / "s"
+        save(picture(41), img / "big.jpg")
+        save(picture(41).resize((900, 675)), img / "smaller.jpg", date="2015:06:14 12:00:00")
+        run_phase2(cfg)
+        run_phase3(cfg)
+        pend = list_reviews(cfg, "pending")["items"]
+        assert [i["kind"] for i in pend] == ["duplicate"]
+        it = pend[0]
+        assert it["other"]["width"] == 1200                                     # proposal: keep the bigger one
+        out = decide(cfg, it["id"], "swap")
+        assert out["ok"] and "kept" in out["message"]
+        m = Manifest(cfg.manifest, cfg.tz)
+        big = m.db.execute("SELECT * FROM files WHERE id=?", (it["other"]["id"],)).fetchone()
+        small = m.db.execute("SELECT * FROM files WHERE id=?", (it["file"]["id"],)).fetchone()
+        m.close()
+        assert big["status"] == "excluded" and big["keeper_pipeline_id"] == small["pipeline_id"]
+        assert small["status"] in ("processed", "pending-conflict")   # the dates differ: a conflict
+        assert list_reviews(cfg, "done")["items"][0]["status"] == "swapped"
+    finally:
+        fake.close()
+
+
+def album_page(seed: int) -> Image.Image:
+    page = Image.new("RGB", (2480, 3508), (246, 245, 240))
+    for n, (x, y) in enumerate([(160, 220), (1300, 220), (160, 1900), (1300, 1900)]):
+        page.paste(picture(seed * 10 + n, size=(1000, 1300)), (x, y))
+    return page
+
+
+@needs_exiftool
+def test_album_pages_are_flagged_not_crops(tmp_path, monkeypatch):
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    try:
+        img = stack / "sorted" / "images" / "albums"
+        save(album_page(5), img / "page1.jpg", model="Perfection V600")
+        save(album_page(6), img / "page2.jpg", model="Perfection V600", date="2015:06:14 10:05:00")
+        run_phase2(cfg)
+        dry = run_phase3(cfg, dry_run=True)
+        assert dry["stats"].get("would-review:album-page") == 2
+        assert {i["kind"] for i in list_reviews(cfg, "dry")["items"]} == {"album"}
+        run_phase3(cfg)
+        pend = list_reviews(cfg, "pending")["items"]
+        assert [i["kind"] for i in pend] == ["album", "album"]
+        assert decide(cfg, pend[0]["id"], "accept")["message"].startswith("kept as an album page")
+        assert decide(cfg, pend[1]["id"], "reject")["message"].startswith("not an album page")
+        m = Manifest(cfg.manifest, cfg.tz)
+        flags = {(r[0], r[1]) for r in m.db.execute("SELECT file_id, flag FROM flags WHERE flag LIKE '%album%'")}
+        m.close()
+        assert {f for _i, f in flags} == {"album-page", "not-album-page"}
+    finally:
+        fake.close()

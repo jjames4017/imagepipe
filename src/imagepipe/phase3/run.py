@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS p3_files (
 );
 CREATE TABLE IF NOT EXISTS reviews (
     id         INTEGER PRIMARY KEY,
-    kind       TEXT NOT NULL,   -- classify | duplicate | crop | small
+    kind       TEXT NOT NULL,   -- classify | duplicate | crop | small | album
     file_id    INTEGER NOT NULL,
     other_id   INTEGER,         -- duplicate/crop: the copy that would be kept
     proposal   TEXT NOT NULL,   -- where the file would go, e.g. 06-screenshot, 08-size-dup
@@ -104,6 +104,7 @@ class Phase3(Phase2):
         self.ollama = (tools.ollama.url, tools.ollama.model) if tools and tools.ollama.url and \
             tools.ollama.model and self.p3.use_ollama else None
         self.rows_out: list = []
+        self.album_ids: set[int] = set()  # album pages found in this run (#93)
         self.pool_ids: list[int] = []
         self.pool = None
 
@@ -176,7 +177,9 @@ class Phase3(Phase2):
         how = ["image model"]
         name = Path(self.original_path(r["id"]) or r["current_path"]).name
         w, h = r["width"] or 0, r["height"] or 0
-        camera = bool((md.get("make") or md.get("model") or r["camera_model"] or "").strip())
+        make, model = md.get("make") or r["camera_make"], md.get("model") or r["camera_model"]
+        scanner = ft.is_scanner(make, model)
+        camera = bool((make or model or "").strip()) and not scanner  # a scanner isn't a camera (#96)
         if ft.SCREENSHOT_NAME.search(name):
             cls, conf = "screenshot", max(conf if cls == "screenshot" else 0.0, 95.0)
             how.append("name says screenshot")
@@ -188,12 +191,14 @@ class Phase3(Phase2):
         if cls != "photo" and camera:
             conf *= 0.7
             how.append("has camera EXIF")
+        elif scanner and cls != "photo":
+            how.append(f"scanned ({' '.join(x for x in (make, model) if x)})")
         words = None
         if cls == "document" or (cls == "meme" and conf < self.p3.classify_auto):
             words = ft.ocr_words(r["current_path"])
             if cls == "document":
-                if words >= self.p3.ocr_words:
-                    conf = min(99.0, conf + 15.0)
+                if words >= self.p3.ocr_words:  # enough text: at least the automatic threshold (#95)
+                    conf = min(99.0, max(conf + 15.0, float(self.p3.classify_auto)))
                     how.append(f"{words} words read")
                 elif words < 5:
                     conf *= 0.6
@@ -261,6 +266,18 @@ class Phase3(Phase2):
                 out.append((self.pool_ids[start + int(i)], float(sims[i]) * 100.0))
         return sorted(out, key=lambda x: -x[1])
 
+    def album_regions(self, r) -> int:
+        """Photos on this scan if it's an album page (2 or more), else 0."""
+        if not ft.page_shaped(r["width"], r["height"]) or self.m.db.execute(
+                "SELECT 1 FROM flags WHERE file_id=? AND flag='not-album-page'", (r["id"],)).fetchone():
+            return 0
+        n = ft.photo_regions(r["current_path"])
+        return n if n >= 2 else 0
+
+    def _album(self, file_id: int) -> bool:
+        return file_id in self.album_ids or self.m.db.execute(
+            "SELECT 1 FROM flags WHERE file_id=? AND flag='album-page'", (file_id,)).fetchone() is not None
+
     def burst_pair(self, a, b) -> bool:
         if not (a["camera_model"] and a["camera_model"] == b["camera_model"] and a["date_taken"] and b["date_taken"]):
             return False
@@ -287,7 +304,7 @@ class Phase3(Phase2):
         best = None
         for oid, esim in sorted(cands, key=lambda x: -x[1])[:10]:
             o = self.row(oid)
-            if o is None or self.burst_pair(r, o) or (o["status"] == "excluded" and
+            if o is None or self._album(oid) or self.burst_pair(r, o) or (o["status"] == "excluded" and
                                                       not (o["excluded_reason"] or "").startswith("09-small")):
                 continue  # gone meanwhile (moved earlier in this run)
             op = self.p3row(oid)
@@ -300,11 +317,19 @@ class Phase3(Phase2):
             else:  # same scene by the model, different by the hash: one may be a crop of the other
                 small, big = (r, o) if (r["width"] or 0) * (r["height"] or 0) <= (o["width"] or 0) * (o["height"] or 0) \
                     else (o, r)
-                cm = ft.crop_match(small["current_path"], big["current_path"]) if esim >= floor * 100 else 0.0
+                cm, scene = ft.crop_relation(small["current_path"], big["current_path"]) if esim >= floor * 100 \
+                    else (0.0, None)
                 if cm < 50:
                     continue
                 m = {"other": o, "emb": round(esim, 1), "hash": round(hsim, 1), "crop": cm, "kind": "crop",
                      "sim": round(esim, 1), "action": "review"}
+                # which one shows more of the scene (#94): the keeper for a crop, whatever its pixel count
+                if scene is not None and scene < 0.95:
+                    m["shows_more"] = big["id"]
+                elif scene is not None and scene > 1.05:
+                    m["shows_more"] = small["id"]
+                if scene is not None:
+                    m["scene"] = scene
             if best is None or (m["kind"], m["sim"]) > (best["kind"], best["sim"]):  # 'duplicate' > 'crop'
                 best = m
         return best
@@ -455,15 +480,34 @@ class Phase3(Phase2):
                     self.review("classify", r, c["dest"], detail, False)
                     self.stats[f"review:{c['dest']}"] += 1
                     continue  # waiting for review: not used as a duplicate keeper meanwhile
+                regions = self.album_regions(r)
+                if regions:  # several photos on one scan: not a duplicate of anything (#93)
+                    detail = {"regions": regions, "size": f"{r['width']}x{r['height']}"}
+                    report_rows.append([batch, r["pipeline_id"], r["current_path"], "album page",
+                                        "needs splitting", "review", json.dumps(detail)])
+                    self.album_ids.add(r["id"])
+                    if not self.dry:
+                        self.flag(r["id"], "album-page", f"{regions} photos on one scan")
+                    self.review("album", r, "needs splitting", detail, False)
+                    self.stats[f"{'would-' if self.dry else ''}review:album-page"] += 1
+                    continue
                 m = self.similar(r, kept)
                 if m is not None:
                     o = m["other"]
                     (keep, kmd), (lose, lmd) = self.keeper_of(r, o)
+                    why = "better copy (size, format, metadata)"
+                    if m.get("shows_more") is not None and m["shows_more"] != keep["id"]:
+                        (keep, kmd), (lose, lmd) = (lose, lmd), (keep, kmd)
+                    if m.get("shows_more") is not None:
+                        why = "shows more of the scene"
                     if o["status"] == "excluded":  # a small photo waiting in 09: the bigger one wins
                         (keep, kmd), (lose, lmd) = ((r, md), (o, meta.read_meta(self.tools.r, o["current_path"])))
+                        why = "the bigger copy"
                     detail = {k: v for k, v in m.items() if k != "other"} | {
                         "keep": keep["pipeline_id"], "keep_size": f"{keep['width']}x{keep['height']}",
-                        "lose_size": f"{lose['width']}x{lose['height']}"}
+                        "lose_size": f"{lose['width']}x{lose['height']}", "why_keep": why,
+                        "fewer_pixels": (keep["width"] or 0) * (keep["height"] or 0)
+                        < (lose["width"] or 0) * (lose["height"] or 0)}
                     report_rows.append([batch, lose["pipeline_id"], lose["current_path"], m["kind"], "08-size-dup",
                                         m["action"], json.dumps(detail)])
                     if self.dry:
@@ -571,7 +615,7 @@ def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0)
     m = Manifest(cfg.manifest, cfg.tz)
     try:
         m.db.executescript(P3_SCHEMA)
-        where = "status='pending'" if which == "pending" else "dry=1" if which == "dry" else "status IN ('accepted','rejected')"
+        where = "status='pending'" if which == "pending" else "dry=1" if which == "dry" else "status IN ('accepted','rejected','swapped')"
         total = m.db.execute(f"SELECT COUNT(*) FROM reviews WHERE {where}").fetchone()[0]
         out = []
         for rv in m.db.execute(f"SELECT * FROM reviews WHERE {where} ORDER BY kind, id LIMIT ? OFFSET ?",
@@ -591,8 +635,8 @@ def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0)
 
 def decide(cfg, review_id: int, action: str) -> dict:
     """action: accept (do what was proposed) | reject (keep the photo where it is / not a duplicate)."""
-    if action not in ("accept", "reject"):
-        raise ValueError("action must be accept or reject")
+    if action not in ("accept", "reject", "swap"):
+        raise ValueError("action must be accept, reject or swap")
     p = Phase3.__new__(Phase3)
     Phase2.__init__(p, cfg)
     p.p3 = cfg.phase3 or Phase3Config()
@@ -623,8 +667,25 @@ def decide(cfg, review_id: int, action: str) -> dict:
             elif rv["kind"] == "small":
                 p.exclude(f, "09-small-no-match", "accepted on the Review tab")
                 msg = "moved to 09-small-no-match"
+            elif rv["kind"] == "album":
+                p.flag(f["id"], "album-page", "confirmed on the Review tab - to split")
+                msg = "kept as an album page, flagged for splitting"
+        elif action == "swap":  # duplicates/crops: keep the other copy instead (#94)
+            if rv["kind"] not in ("duplicate", "crop"):
+                raise ValueError("Only duplicates and crops can swap which copy is kept")
+            lose = p.row(rv["other_id"])
+            if lose is None or lose["status"] == "excluded":
+                raise ValueError("The other copy has been moved meanwhile")
+            det = json.loads(rv["detail"] or "{}")
+            p.apply_duplicate(f, meta.read_meta(p.tools.r, f["current_path"]), lose,
+                              meta.read_meta(p.tools.r, lose["current_path"]), float(det.get("sim") or 0))
+            msg = f"kept {f['pipeline_id']}; {lose['pipeline_id']} merged into it and moved to 08-size-dup"
+        elif rv["kind"] == "album":
+            p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='album-page'", (f["id"],))
+            p.flag(f["id"], "not-album-page", "rejected on the Review tab")
+            msg = "not an album page - kept as a photo"
         p.m.db.execute("UPDATE reviews SET status=?, decided_at=? WHERE id=?",
-                       ("accepted" if action == "accept" else "rejected", p.m.now(), review_id))
+                       ({"accept": "accepted", "swap": "swapped"}.get(action, "rejected"), p.m.now(), review_id))
         if not p.m.db.execute("SELECT 1 FROM reviews WHERE file_id=? AND status='pending'", (f["id"],)).fetchone():
             p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='review'", (f["id"],))
         p.m.db.commit()

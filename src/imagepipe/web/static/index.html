@@ -279,8 +279,10 @@
       <h2>Review (phase 3)</h2>
       <p class="sub">Phase 3's calls that need you: screenshots, memes, documents and uncertain images it isn't sure
         about (or that carry your work), possible duplicates between the review and automatic thresholds, crops, and
-        small photos with your work. <b>Accept</b> does what is proposed; <b>Reject</b> keeps the photo where it is
-        (and, for duplicates, keeps both). A dry run's list is shown read-only, each marked automatic or review.</p>
+        small photos with your work, and album pages (several photos on one scan). <b>Accept</b> does what is
+        proposed; <b>Reject</b> keeps the photo where it is (and, for duplicates, keeps both). For duplicates and crops,
+        <b>Keep the other one instead</b> keeps the copy shown as "would move" and moves the other. A dry run's list is
+        shown read-only, each marked automatic or review - the buttons appear after a real run.</p>
       <div class="row">
         <select id="rv-which"><option value="pending">waiting for you</option><option value="dry">last dry run (preview)</option>
           <option value="done">decided</option></select>
@@ -611,7 +613,8 @@ $("#cf-prev").onclick = () => loadConflicts(cfOff - CF_PAGE); $("#cf-next").oncl
 
 // ---------- review (phase 3)
 let rvOff = 0; const RV_PAGE = 25;
-const KIND = {classify: "Not a photo?", duplicate: "Possible duplicate", crop: "Possible crop", small: "Small, no bigger copy"};
+const KIND = {classify: "Not a photo?", duplicate: "Possible duplicate", crop: "Possible crop", small: "Small, no bigger copy",
+  album: "Album page?"};
 async function loadReviews(off) {
   rvOff = Math.max(0, off);
   const which = $("#rv-which").value;
@@ -624,11 +627,19 @@ async function loadReviews(off) {
     const d = it.detail || {};
     const facts = it.kind === "classify" ? `${esc(d.class)} - ${d.confidence}% sure<div class="muted">${esc(d.how || "")}</div>`
       : it.kind === "small" ? `long edge ${d.long_edge}px${d.human_work ? " - has your work" : ""}`
-      : `image model ${d.emb}% / hash ${d.hash}%${d.crop !== undefined ? ` / crop match ${d.crop}%` : ""}`;
+      : it.kind === "album" ? `${d.regions} photos on one ${esc(d.size || "")} scan - it isn't compared with other photos as a duplicate`
+      : `image model ${d.emb}% / hash ${d.hash}%${d.crop !== undefined ? ` / crop match ${d.crop}%` : ""}` +
+        (d.why_keep ? `<div class="muted">Kept copy chosen because it ${d.why_keep === "shows more of the scene" ? "shows more of the scene" : "is the " + esc(d.why_keep)}` +
+          `${d.fewer_pixels ? " - note: it has fewer pixels than the other" : ""}</div>` : "");
     const tag = it.dry ? `<span class="pill">${it.auto ? "would be automatic" : "would go to review"}</span>` :
       it.status !== "pending" ? `<span class="pill">${esc(it.status)}</span>` : "";
-    const btns = it.status === "pending" ? `<button class="b primary" data-rv="${it.id}" data-act="accept">Accept: move to ${esc(it.proposal)}</button>
-      <button class="b" data-rv="${it.id}" data-act="reject">${it.kind === "duplicate" || it.kind === "crop" ? "Not a duplicate - keep both" : "Reject - keep it"}</button>` : "";
+    const dup = it.kind === "duplicate" || it.kind === "crop";
+    const btns = it.status !== "pending" ? "" : it.kind === "album"
+      ? `<button class="b primary" data-rv="${it.id}" data-act="accept">Yes - album page, flag it for splitting</button>
+         <button class="b" data-rv="${it.id}" data-act="reject">Not an album page - keep it as a photo</button>`
+      : `<button class="b primary" data-rv="${it.id}" data-act="accept">Accept: move to ${esc(it.proposal)}</button>` +
+        (dup ? `<button class="b" data-rv="${it.id}" data-act="swap">Keep the other one instead</button>` : "") +
+        `<button class="b" data-rv="${it.id}" data-act="reject">${dup ? "Not a duplicate - keep both" : "Reject - keep it"}</button>`;
     return `<div class="conf"><div class="row" style="justify-content:space-between"><b>${esc(KIND[it.kind] || it.kind)} - ${esc(it.proposal)}</b>
       ${tag} <span class="muted">batch ${esc(it.batch || "")}</span></div>
       <div class="thumbs">${fig(it.file, it.other ? "would move" : "this photo")}${fig(it.other, "would be kept")}</div>

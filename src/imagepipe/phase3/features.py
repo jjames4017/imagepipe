@@ -40,6 +40,20 @@ SCREEN_SIZES = {(w, h) for a, b in [
     (640, 1136), (1366, 768), (1280, 720), (1280, 800), (1440, 900), (1600, 900), (1680, 1050), (1920, 1080),
     (1920, 1200), (2560, 1440), (2560, 1600), (2880, 1800), (3840, 2160), (2048, 1536), (1536, 2048),
     (2224, 1668), (2388, 1668), (2732, 2048)] for (w, h) in ((a, b), (b, a))}
+# Scanners write their make/model into EXIF just like cameras; they aren't evidence of a real photo (#96).
+SCANNER = re.compile(
+    r"scan|perfection|expression \d|epson (gt|ds|es|ff|v\d)|\bgt-\d|canoscan|lide|scanjet|scansnap|fi-\d|"
+    r"plustek|opticfilm|opticbook|microtek|avision|visioneer|brother (ads|mfc|dcp)|\bmfc-|\bdcp-|"
+    r"officejet|deskjet|envy|laserjet|pixma|imageclass|imagerunner|workforce|ecotank|xerox|kodak (i|s)\d|"
+    r"doxie|fujitsu fi|panasonic kv|reflecta|pacific image|wolverine|kodak scanza|magicscan|film ?scanner",
+    re.I)
+
+
+def is_scanner(make: str | None, model: str | None) -> bool:
+    text = f"{make or ''} {model or ''}".strip()
+    return bool(text) and SCANNER.search(text) is not None
+
+
 SCREENSHOT_NAME = re.compile(r"(screen ?shot|screen_shot|screenshot|captura|bildschirmfoto|schermata|scrnli)", re.I)
 
 
@@ -111,29 +125,87 @@ def ocr_words(path: str) -> int:
 
 def crop_match(small_path: str, big_path: str) -> float:
     """How well one image fits inside the other (0-100), by feature matching (OpenCV ORB + homography)."""
+    return crop_relation(small_path, big_path)[0]
+
+
+def crop_relation(small_path: str, big_path: str) -> tuple[float, float | None]:
+    """(match 0-100, scene ratio). The scene ratio is how much of the big image's scene the small one covers:
+    under 1 - the small one is cut from the big one (the big one shows more); over 1 - the small one shows more
+    of the scene than the big one (the big one is the crop, just with more pixels); None - not known."""
     try:
         import cv2
         import numpy as np
     except ImportError:
-        return 0.0
+        return 0.0, None
     a = np.array(load(small_path, 1024).convert("L"))
     b = np.array(load(big_path, 1024).convert("L"))
     orb = cv2.ORB_create(2000)
     ka, da = orb.detectAndCompute(a, None)
     kb, db = orb.detectAndCompute(b, None)
     if da is None or db is None or len(ka) < 20 or len(kb) < 20:
-        return 0.0
+        return 0.0, None
     matches = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(da, db, k=2)
     good = [m for m, *rest in matches if rest and m.distance < 0.75 * rest[0].distance]
     if len(good) < 15:
-        return 0.0
+        return 0.0, None
     src = np.float32([ka[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
     dst = np.float32([kb[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-    _h, mask = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
-    if mask is None:
-        return 0.0
+    hmat, mask = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
+    if mask is None or hmat is None:
+        return 0.0, None
     inliers = int(mask.sum())
-    return round(100.0 * min(1.0, inliers / max(40, min(len(ka), len(kb)) * 0.25)), 1)
+    score = round(100.0 * min(1.0, inliers / max(40, min(len(ka), len(kb)) * 0.25)), 1)
+    h, w = a.shape[:2]
+    corners = np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
+    try:
+        quad = cv2.perspectiveTransform(corners, hmat)
+        area = abs(float(cv2.contourArea(quad)))
+    except cv2.error:
+        return score, None
+    big_area = float(b.shape[0] * b.shape[1])
+    return score, (round(area / big_area, 3) if big_area else None)
+
+
+# -- album pages (#93) ---------------------------------------------------------------------------------
+PAGE_RATIOS = (1.414, 1.294, 1.25, 1.333)  # A-series, US Letter, 8x10, 4:3 flatbed beds
+ALBUM_MIN_EDGE = 2400                     # page scans are big; a small picture of a page isn't checked
+
+
+def page_shaped(width: int | None, height: int | None) -> bool:
+    if not width or not height:
+        return False
+    long_, short = max(width, height), min(width, height)
+    return long_ >= ALBUM_MIN_EDGE and any(abs(long_ / short - r) <= 0.04 for r in PAGE_RATIOS)
+
+
+def photo_regions(path: str) -> int:
+    """How many separate photo-sized areas a page scan holds: rectangles that stand out from the light page
+    (each at least 3% of the page). 2 or more = an album page that needs splitting."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return 0
+    im = np.array(load(path, 1024).convert("L"))
+    h, w = im.shape[:2]
+    border = np.concatenate([im[:8].ravel(), im[-8:].ravel(), im[:, :8].ravel(), im[:, -8:].ravel()])
+    bg = float(np.median(border))
+    if bg < 150:  # not a light page (a dark scanner lid, a photo filling the bed): don't guess
+        return 0
+    blur = cv2.GaussianBlur(im, (5, 5), 0)
+    mask = (blur < bg - 25).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))  # small: keeps the gaps between prints
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    page = float(w * h)
+    n = 0
+    for c in contours:
+        x, y, cw, ch = cv2.boundingRect(c)
+        area = cw * ch
+        if area < 0.03 * page or area > 0.9 * page:
+            continue
+        if cv2.contourArea(c) / area >= 0.8:  # rectangular, like a print
+            n += 1
+    return n
 
 
 # -- imagepipe-ml -------------------------------------------------------------------------------
