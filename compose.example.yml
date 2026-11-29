@@ -24,3 +24,37 @@ services:
       - /srv/photos:/sources/photos:ro        # CHANGE ME: a source folder, always read-only
       # - /wolf-pool/vault:/wolf-pool/vault   # triage: sources and filestack in ONE mount, same path as the host
       # - /mnt/appdata/imagelibrary:/mnt/appdata/imagelibrary:ro   # PhotoPrism export: PhotoPrism's originals, read-only
+
+  # Phase 3: the GPU helper (NVIDIA GPU + NVIDIA container toolkit on the host)
+  # imagepipe-ml:
+  #   image: ghcr.io/<owner>/imagepipe-ml:latest
+  #   container_name: imagepipe-ml
+  #   restart: unless-stopped
+  #   ports:
+  #     - "8030:8030"
+  #   volumes:
+  #     - /srv/imagepipe-ml/models:/models    # CHANGE ME: the model (about 2 GB) is kept here
+  #   deploy:
+  #     resources:
+  #       reservations:
+  #         devices:
+  #           - driver: nvidia
+  #             count: 1
+  #             capabilities: [gpu]
+  #
+  # Phase 3 (optional): Ollama with a vision model, for images the image model is unsure about
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   container_name: ollama
+  #   restart: unless-stopped
+  #   ports:
+  #     - "11434:11434"
+  #   volumes:
+  #     - /srv/ollama:/root/.ollama           # CHANGE ME: models
+  #   deploy:
+  #     resources:
+  #       reservations:
+  #         devices:
+  #           - driver: nvidia
+  #             count: 1
+  #             capabilities: [gpu]

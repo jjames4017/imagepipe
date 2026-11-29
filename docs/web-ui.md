@@ -13,14 +13,15 @@ There is **no login**: keep it on your LAN.
 
 | Page | What it does |
 |---|---|
-| Run | Buttons for catalogue, catalogue reports/CSV, **Check PDFs** (see [Triage](stages/triage.md#check-pdfs)), **PhotoPrism export** (dry run and export, with an optional limit - see [PhotoPrism export](stages/ppexport.md)), **Phase 2** (find photos and make batches; run a batch; ready check - see [Phase 2](stages/phase2.md)), triage scan (with a choice to re-read problem files, chosen file types, or everything), plan, apply (with an optional trial-run limit) and the notification test. Shows the running job's live progress as labelled columns - Phase, Done / total, %, Rate, Data, Elapsed, ETA, and Detail (what it is doing now: the folder being planned, the file being moved, problems found) - and its output, with **Pause**/**Resume** and **Stop** buttons. One job at a time |
+| Run | Buttons for catalogue, catalogue reports/CSV, **Check PDFs** (see [Triage](stages/triage.md#check-pdfs)), **PhotoPrism export** (dry run and export, with an optional limit - see [PhotoPrism export](stages/ppexport.md)), **Phase 2** (find photos and make batches; run a batch; ready check - see [Phase 2](stages/phase2.md)), **Phase 3** (dry run and real run - see [Phase 3](stages/phase3.md)), triage scan (with a choice to re-read problem files, chosen file types, or everything), plan, apply (with an optional trial-run limit) and the notification test. Shows the running job's live progress as labelled columns - Phase, Done / total, %, Rate, Data, Elapsed, ETA, and Detail (what it is doing now: the folder being planned, the file being moved, problems found) - and its output, with **Pause**/**Resume** and **Stop** buttons. One job at a time |
 | Status | The same as `imagepipe status`, `imagepipe triage status` and `imagepipe phase2 status` |
 | Plan review | Every file the last triage plan placed - from, to, bucket, rule, date and smartname and where each came from - filterable by bucket and rule, and searchable. Nothing here has moved yet |
 | Files | Search the files triage has placed and move them to another triage destination - see [Moving files by hand](stages/triage.md#moving-files-by-hand-files-tab) |
+| Review | Phase 3's calls that need you, and the last dry run's list (read-only, each marked automatic or review) - see [Phase 3](stages/phase3.md#dry-run-and-review) |
 | Conflicts | Dates/times (time zone included) and locations that disagree, from phase 2 - see [Conflicts](#conflicts). The tab shows how many are waiting |
 | Actions | Everything triage has done, newest first, filterable and searchable (the same as `actions.csv`) |
 | Reports | Every report and log, to read in the page or download, and the JPEG/PNG working copies from `imagepipe layered render` (click to view the picture). **Delete** next to each removes that file; **Delete all logs** removes every log and report listed. Both ask first and are refused while a job is running. The audit trail (`actions.csv`) and the triage database are always kept, and folders left empty are removed |
-| Settings | Every setting in the config file, as a form or as raw YAML. Triage shows the filestack folder read-only (it comes from `IMAGEPIPE_FILESTACK` in the compose file) and the **Categories** list: each category's extensions and the pipeline that picks it up, or none. **External tools**: the address (and login or API key) of ScanSplitter, PhotoPrism, Immich, A-Eye and digiKam, each with a **Test** button |
+| Settings | Every setting in the config file, as a form or as raw YAML. Triage shows the filestack folder read-only (it comes from `IMAGEPIPE_FILESTACK` in the compose file) and the **Categories** list: each category's extensions and the pipeline that picks it up, or none. **External tools**: the address (and login or API key) of ScanSplitter, PhotoPrism, Immich, A-Eye, digiKam, imagepipe-ml and Ollama, each with a **Test** button |
 
 **Apply asks first.** It is the one job that moves files, so the page shows how
 many files are planned and asks you to confirm.
@@ -72,7 +73,8 @@ where they were next time, and plan starts over (keeping every ID it gave).
 
 Settings -> **External tools** holds where each outside tool is: ScanSplitter,
 PhotoPrism (address, username, password), Immich (address, API key), A-Eye
-(address, username, password) and digiKam (address, username, password). Nothing is hard-coded, so the same image works on any system.
+(address, username, password), digiKam (address, username, password), imagepipe-ml
+(address) and Ollama (address, model). Nothing is hard-coded, so the same image works on any system.
 Apprise stays under **Notifications** and is tested with the Run tab's
 "Send a test notification".
 
@@ -85,6 +87,8 @@ form (saved or not) and changes nothing in the tool:
 | PhotoPrism | `GET /api/v1/status` answers `operational`; with a username and password, signs in and out again |
 | Immich | `GET /api/server/ping` answers `pong`; with an API key, `GET /api/users/me` accepts it |
 | A-Eye | `GET /api/health` answers; with a username and password, signs in to `GET /api/watch/status` (HTTP Basic, read-only) |
+| imagepipe-ml | `GET /health` answers; shows the model, the GPU and its free memory |
+| Ollama | `GET /api/tags` answers; with a model set, checks it is pulled there |
 | digiKam | the web page answers; with a username and password, signs in (HTTP Basic). Without them a page that asks for a login fails the Test |
 
 HTTPS addresses with self-signed certificates are accepted. Passwords and keys

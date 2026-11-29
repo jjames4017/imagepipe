@@ -136,12 +136,25 @@ class DigikamTool:
     password: str = ""
 
 
+@dataclass
+class MLTool:
+    url: str = ""            # imagepipe-ml (SigLIP 2 on the GPU), e.g. http://10.10.1.30:8030
+
+
+@dataclass
+class OllamaTool:
+    url: str = ""            # e.g. http://10.10.1.30:11434 - any server on the LAN
+    model: str = ""          # a vision model, e.g. qwen2.5vl:7b
+
+
 TOOL_CLASSES = {
     "scansplitter": ScanSplitterTool,
     "photoprism": PhotoPrismTool,
     "immich": ImmichTool,
     "a_eye": AEyeTool,
     "digikam": DigikamTool,
+    "ml": MLTool,
+    "ollama": OllamaTool,
 }
 
 
@@ -152,6 +165,8 @@ class ToolsConfig:
     immich: ImmichTool = field(default_factory=ImmichTool)
     a_eye: AEyeTool = field(default_factory=AEyeTool)
     digikam: DigikamTool = field(default_factory=DigikamTool)
+    ml: MLTool = field(default_factory=MLTool)
+    ollama: OllamaTool = field(default_factory=OllamaTool)
 
 
 def parse_tools(data) -> ToolsConfig:
@@ -270,6 +285,26 @@ def check(tool: str, values: dict) -> dict:
                     return {"ok": False, "message": "Immich answered, but the API key was refused"}
                 raise
             return {"ok": True, "message": "Immich answered and the API key works"}
+        if tool == "ml":
+            status, raw = _request(f"{url}/health")
+            h = _json(raw) or {}
+            if not h.get("ok"):
+                return {"ok": False, "message": f"Unexpected answer from /health: {raw[:200]!r}"}
+            gpu = h.get("gpu")
+            where = (f"{gpu['name']}, {gpu['free_mb']:,} of {gpu['total_mb']:,} MB free" if gpu
+                     else "no GPU - running on the CPU (slow)")
+            return {"ok": True, "message": f"imagepipe-ml answered: {h.get('model')} on {where}"}
+        if tool == "ollama":
+            status, raw = _request(f"{url}/api/tags")
+            names = [m.get("name", "") for m in (_json(raw) or {}).get("models", [])]
+            model = str(values.get("model") or "").strip()
+            if not model:
+                return {"ok": True, "message": f"Ollama answered ({len(names)} model(s)); no model set yet"}
+            have = model in names or f"{model}:latest" in names
+            if not have:
+                return {"ok": False, "message": f"Ollama answered, but the model '{model}' isn't pulled there "
+                                                f"(it has: {', '.join(names) or 'none'})"}
+            return {"ok": True, "message": f"Ollama answered and has the model '{model}'"}
         user, pw = str(values.get("username") or ""), str(values.get("password") or "")
         if tool == "a_eye":
             status, raw = _request(f"{url}/api/health")  # needs no login

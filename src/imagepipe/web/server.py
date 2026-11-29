@@ -51,6 +51,8 @@ JOBS = {
     "triage-reprocess": "Triage: reprocess PDF project",
     "ppexport-dry": "PhotoPrism export (dry run)",
     "ppexport": "PhotoPrism export (copies files)",
+    "phase3-dry": "Phase 3 (dry run)",
+    "phase3-run": "Phase 3 (moves files)",
     "phase2-find": "Phase 2: find photos and make batches",
     "phase2-run": "Phase 2: run batches (stages 1, 2, 4)",
     "phase2-ready-check": "Phase 2: ready check",
@@ -106,6 +108,19 @@ def build_argv(job: str, opts: dict) -> list[str]:
             raise ValueError("Limit must be a whole number above 0")
         return ["photoprism-export"] + (["--dry-run"] if job == "ppexport-dry" else []) + \
             (["--limit", limit] if limit else [])
+    if job in ("phase3-dry", "phase3-run"):
+        argv = ["phase3", "run"] + (["--dry-run"] if job == "phase3-dry" else [])
+        batch = str(opts.get("batch") or "").strip()
+        if batch:
+            if not all(c.isalnum() or c == "-" for c in batch):
+                raise ValueError("A batch name has only letters, digits and hyphens")
+            return argv + ["--batch", batch]
+        count = str(opts.get("count") or "").strip().lower()
+        if count == "all":
+            return argv + ["--all"]
+        if count and not (count.isdigit() and int(count) > 0):
+            raise ValueError("Number of batches must be a whole number above 0, or 'all'")
+        return argv + (["--count", count] if count else [])
     if job == "phase2-run":
         count = str(opts.get("count") or "").strip().lower()
         if count == "all":
@@ -228,9 +243,10 @@ class JobRunner:
                 if cut == -1:
                     break
                 line, buf = buf[:cut], buf[cut + 1:]
-                self._line(job, line.decode("utf-8", "replace").replace("\x1b[2K", "").rstrip())
+                # strip only spaces/tabs/CR: str.rstrip() would also remove FINAL_MARK (\x1e counts as space)
+                self._line(job, line.decode("utf-8", "replace").replace("\x1b[2K", "").rstrip(" \t\r"))
         if buf:
-            self._line(job, buf.decode("utf-8", "replace").rstrip())
+            self._line(job, buf.decode("utf-8", "replace").rstrip(" \t\r"))
         rc = proc.wait()
         with self.lock:
             # the last value of each progress bar goes into the log
@@ -662,6 +678,11 @@ def make_handler(app: App):
                     self._json({"projects": projects(app.cfg())})
                 elif url.path == "/api/conflicts":
                     self._json(app.conflicts(q))
+                elif url.path == "/api/reviews":
+                    from imagepipe.phase3.run import list_reviews
+
+                    self._json(list_reviews(app.cfg(), q.get("which") or "pending",
+                                            min(int(q.get("limit") or 100), 500), int(q.get("offset") or 0)))
                 elif url.path == "/api/thumb":
                     body = app.thumb(int(q.get("file_id") or 0))
                     if body is None:
@@ -732,6 +753,13 @@ def make_handler(app: App):
                                                  str(body.get("dest") or "")))
                 elif url.path == "/api/conflicts/resolve":
                     self._json(app.resolve_conflict(body))
+                elif url.path == "/api/reviews/decide":
+                    from imagepipe.phase3.run import decide
+
+                    job = app.runner.job
+                    if job is not None and job["status"] in ACTIVE:
+                        raise RuntimeError("A job is running. Wait for it to finish (or stop it) before deciding.")
+                    self._json(decide(app.cfg(), int(body.get("id") or 0), str(body.get("action") or "")))
                 elif url.path == "/api/reports/delete":
                     self._json(app.delete_reports(body.get("paths") or [], everything=bool(body.get("all"))))
                 else:

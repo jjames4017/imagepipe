@@ -74,6 +74,7 @@
     <button data-tab="actions">Actions</button>
     <button data-tab="files">Files</button>
     <button data-tab="conflicts">Conflicts <span id="conf-count" class="pill" hidden></span></button>
+    <button data-tab="review">Review</button>
     <button data-tab="reports">Reports</button>
     <button data-tab="settings">Settings</button>
   </nav>
@@ -152,6 +153,15 @@
           <button class="b danger" data-job="phase2-run">Run batch - moves files</button>
           <button class="b" data-job="phase2-ready-check">Ready check</button>
         </div>
+        <h2 style="margin-top:16px">Phase 3</h2>
+        <p class="sub">Classify (screenshots, memes, documents), similar duplicates and RAW working copies, for batches
+          phase 2 has finished. Needs imagepipe-ml (Settings &gt; External tools). Run the dry run first: nothing moves,
+          and every decision is listed on the Review tab marked automatic or review.</p>
+        <div class="row"><span class="muted">Batch</span><input type="text" id="p3-batch" placeholder="next waiting" style="width:150px;min-width:150px">
+          <span class="muted">Number of batches</span><input type="text" id="p3-count" placeholder="1" style="width:90px;min-width:90px">
+          <span class="muted">(a number, or <b>all</b>)</span></div>
+        <div class="row"><button class="b" data-job="phase3-dry">Phase 3 (dry run)</button>
+          <button class="b danger" data-job="phase3-run">Phase 3 - moves files</button></div>
         <h2 style="margin-top:16px">Notifications</h2>
         <div class="row"><button class="b" data-job="notify-test">Send test notification</button></div>
       </div>
@@ -256,6 +266,23 @@
     </div>
   </section>
 
+  <section class="tab" id="tab-review">
+    <div class="card">
+      <h2>Review (phase 3)</h2>
+      <p class="sub">Phase 3's calls that need you: screenshots, memes, documents and uncertain images it isn't sure
+        about (or that carry your work), possible duplicates between the review and automatic thresholds, crops, and
+        small photos with your work. <b>Accept</b> does what is proposed; <b>Reject</b> keeps the photo where it is
+        (and, for duplicates, keeps both). A dry run's list is shown read-only, each marked automatic or review.</p>
+      <div class="row">
+        <select id="rv-which"><option value="pending">waiting for you</option><option value="dry">last dry run (preview)</option>
+          <option value="done">decided</option></select>
+        <span class="muted" id="rv-count"></span><span class="msg" id="rv-msg"></span>
+      </div>
+      <div id="rv-list"></div>
+      <div class="pager"><button class="b" id="rv-prev">Previous</button><button class="b" id="rv-next">Next</button></div>
+    </div>
+  </section>
+
   <!-- REPORTS -->
   <section class="tab" id="tab-reports">
     <div class="card">
@@ -308,7 +335,7 @@ function showMsg(el, text, good) { el.textContent = text; el.className = "msg on
 $$("#nav button").forEach(b => b.onclick = () => {
   $$("#nav button").forEach(x => x.classList.toggle("on", x === b));
   $$("section.tab").forEach(s => s.classList.toggle("on", s.id === "tab-" + b.dataset.tab));
-  ({status: loadStatus, plan: () => loadPlan(0), actions: () => loadActions(0), conflicts: () => loadConflicts(0),
+  ({status: loadStatus, plan: () => loadPlan(0), actions: () => loadActions(0), conflicts: () => loadConflicts(0), review: () => loadReviews(0),
     files: loadFileDests,
     reports: loadReports, settings: loadSettings})[b.dataset.tab]?.();
 });
@@ -340,6 +367,11 @@ $$("[data-job]").forEach(b => b.onclick = async () => {
   if (["catalogue", "report", "export-csv"].includes(kind)) options.source = $("#c-source").value;
   if (kind === "catalogue") options.retry_errors = $("#c-retry").checked;
   if (kind.startsWith("phase2")) options.batch = $("#p2-batch").value;
+  if (kind.startsWith("phase3")) { options.batch = $("#p3-batch").value.trim(); options.count = $("#p3-count").value.trim(); }
+  if (kind === "phase3-run" && !confirm("Run phase 3 (moves files)?\n\nSure calls are applied: screenshots, memes and " +
+      "documents move out, similar duplicates are merged into the better copy and moved to excluded/08-size-dup, small " +
+      "photos with no bigger copy to 09-small-no-match, RAW files to raw-processed after a working copy is made. " +
+      "Everything else waits on the Review tab. Nothing is deleted.")) return;
   if (kind === "phase2-run" && !options.batch) options.count = $("#p2-count").value.trim();
   if (kind === "triage-check-pdfs") options.limit = $("#pdf-limit").value;
   if (kind.startsWith("ppexport")) options.limit = $("#pp-limit").value;
@@ -562,6 +594,43 @@ async function loadConflicts(off) {
 }
 $("#cf-field").onchange = () => loadConflicts(0); $("#cf-status").onchange = () => loadConflicts(0);
 $("#cf-prev").onclick = () => loadConflicts(cfOff - CF_PAGE); $("#cf-next").onclick = () => loadConflicts(cfOff + CF_PAGE);
+
+// ---------- review (phase 3)
+let rvOff = 0; const RV_PAGE = 25;
+const KIND = {classify: "Not a photo?", duplicate: "Possible duplicate", crop: "Possible crop", small: "Small, no bigger copy"};
+async function loadReviews(off) {
+  rvOff = Math.max(0, off);
+  const which = $("#rv-which").value;
+  const r = await api("/api/reviews?" + new URLSearchParams({which, offset: rvOff, limit: RV_PAGE}));
+  $("#rv-count").textContent = `${r.total.toLocaleString()} item(s)`;
+  const fig = (f, label) => f ? `<figure><img loading="lazy" src="/api/thumb?file_id=${f.id}" alt=""
+      onerror="this.replaceWith(Object.assign(document.createElement('div'),{textContent:'(no preview)'}))">
+      ${esc(label)}<div class="muted">${esc(f.pipeline_id || "")} ${f.width || "?"}x${f.height || "?"}</div></figure>` : "";
+  $("#rv-list").innerHTML = r.items.map(it => {
+    const d = it.detail || {};
+    const facts = it.kind === "classify" ? `${esc(d.class)} - ${d.confidence}% sure<div class="muted">${esc(d.how || "")}</div>`
+      : it.kind === "small" ? `long edge ${d.long_edge}px${d.human_work ? " - has your work" : ""}`
+      : `image model ${d.emb}% / hash ${d.hash}%${d.crop !== undefined ? ` / crop match ${d.crop}%` : ""}`;
+    const tag = it.dry ? `<span class="pill">${it.auto ? "would be automatic" : "would go to review"}</span>` :
+      it.status !== "pending" ? `<span class="pill">${esc(it.status)}</span>` : "";
+    const btns = it.status === "pending" ? `<button class="b primary" data-rv="${it.id}" data-act="accept">Accept: move to ${esc(it.proposal)}</button>
+      <button class="b" data-rv="${it.id}" data-act="reject">${it.kind === "duplicate" || it.kind === "crop" ? "Not a duplicate - keep both" : "Reject - keep it"}</button>` : "";
+    return `<div class="conf"><div class="row" style="justify-content:space-between"><b>${esc(KIND[it.kind] || it.kind)} - ${esc(it.proposal)}</b>
+      ${tag} <span class="muted">batch ${esc(it.batch || "")}</span></div>
+      <div class="thumbs">${fig(it.file, it.other ? "would move" : "this photo")}${fig(it.other, "would be kept")}</div>
+      <div>${facts}</div><div class="row" style="margin-top:6px">${btns}</div></div>`;
+  }).join("") || `<p class="muted">Nothing here.</p>`;
+  $$("[data-rv]").forEach(b => b.onclick = async () => {
+    $$("[data-rv]").forEach(x => x.disabled = true);
+    try { const res = await api("/api/reviews/decide", {id: Number(b.dataset.rv), action: b.dataset.act});
+      showMsg($("#rv-msg"), res.message, true); }
+    catch (e) { showMsg($("#rv-msg"), e.message, false); }
+    loadReviews(rvOff);
+  });
+  $("#rv-prev").disabled = rvOff === 0; $("#rv-next").disabled = rvOff + RV_PAGE >= r.total;
+}
+$("#rv-which").onchange = () => loadReviews(0);
+$("#rv-prev").onclick = () => loadReviews(rvOff - RV_PAGE); $("#rv-next").onclick = () => loadReviews(rvOff + RV_PAGE);
 
 // ---------- reports
 async function loadReports() {

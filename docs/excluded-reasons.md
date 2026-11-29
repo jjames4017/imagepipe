@@ -9,9 +9,9 @@ reason.
 |---|---|---|
 | `01-exact-dup` | stage 2/4 | Byte-identical to a file already seen (including re-entries of a library photo) |
 | `02-pixel-dup` | stage 4 | Same pixels, different metadata (metadata merged into the keeper first) |
-| `06-screenshot` | stage 5 | Screenshot |
+| `06-screenshot` | stage 5 (phase 3) | Screenshot |
 | `07-meme-graphic` | stage 5 | Meme, graphic or other non-photo image |
-| `08-size-dup` | stage 6 | Same photo as a better copy: smaller, cropped, rotated or re-compressed |
+| `08-size-dup` | stage 6 (phase 3) | Same photo as a better copy: smaller, cropped, rotated or re-compressed (the `similarity` column says how alike) |
 | `09-small-no-match` | stage 6 | Small image with no larger match yet; checked again on every drop |
 | `10-corrupt` | stage 2 | Unreadable or truncated |
 | `12-blurry-accidental` | stage 9 | A-Eye reject: blurry, badly exposed or accidental |
