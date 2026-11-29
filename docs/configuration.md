@@ -68,6 +68,7 @@ triage section's filestack. See [PhotoPrism export](stages/ppexport.md).
 | `review_tag` | `Review` | Tag for photos archived in PhotoPrism |
 | `private_tag` | `Private` | Tag for private photos |
 | `album_prefix` | `Albums` | Albums are written as `<this>\|<album>` and `<this>/<album>` |
+| `dry_run_sample` | `200` | The dry run also really copies, writes and checks this many files (temporary copies, deleted afterwards); `0` = off |
 
 ## `phase2`
 

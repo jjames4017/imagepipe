@@ -51,7 +51,7 @@ Slightly malformed XMP from some phones doesn't stop the writing.
 
 | Command | What it does | Changes files? |
 |---|---|---|
-| `imagepipe photoprism-export --dry-run` | Report of what would be copied and written | No |
+| `imagepipe photoprism-export --dry-run` | Report of what would be copied and written, and the writes really tested on a sample (`dry_run_sample`, default 200 files, in a temporary folder deleted afterwards; `sample.csv`) | No |
 | `imagepipe photoprism-export [--limit N]` | Copies and writes (`--limit`: the first N photos, for a trial) | **Copies files** (originals untouched) |
 
 Run tab: **PhotoPrism export** - *Export (dry run)* and *Export - copies files*

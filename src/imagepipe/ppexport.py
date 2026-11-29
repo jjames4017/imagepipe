@@ -85,6 +85,7 @@ class PPExportConfig:
     review_tag: str = "Review"                        # archived in PhotoPrism
     private_tag: str = "Private"
     album_prefix: str = "Albums"
+    dry_run_sample: int = 200                         # the dry run also really writes this many (temporary copies)
 
 
 def parse_ppexport(data) -> PPExportConfig:
@@ -105,7 +106,10 @@ def parse_ppexport(data) -> PPExportConfig:
         review_tag=str(data.get("review_tag") or d.review_tag),
         private_tag=str(data.get("private_tag") or d.private_tag),
         album_prefix=str(data.get("album_prefix") or d.album_prefix),
+        dry_run_sample=int(data.get("dry_run_sample", d.dry_run_sample)),
     )
+    if cfg.dry_run_sample < 0:
+        raise ConfigError("photoprism_export.dry_run_sample can't be negative")
     if cfg.faces not in ("all", "manual"):
         raise ConfigError("photoprism_export.faces must be 'all' or 'manual'")
     return cfg
@@ -165,7 +169,7 @@ class PhotoPrism:
             except PhotoPrismError:
                 pass
 
-    def photo_uids(self, archived: bool) -> list[str]:
+    def photo_uids(self, archived: bool, prog=None) -> list[str]:
         out, offset = [], 0
         while True:
             q = {"count": PAGE, "offset": offset, "order": "added", "merged": "false", "quality": 0}
@@ -173,6 +177,8 @@ class PhotoPrism:
                 q["archived"] = "true"
             page = self._call("GET", "/api/v1/photos?" + urllib.parse.urlencode(q)) or []
             out += [p["UID"] for p in page if p.get("UID")]
+            if prog is not None:
+                prog.update(len(page), extra="archived" if archived else "photos")
             if len(page) < PAGE:
                 break
             offset += PAGE
@@ -323,7 +329,8 @@ class Exporter:
         self.api = PhotoPrism(pp.url if pp else "", pp.username if pp else "", pp.password if pp else "")
         self.m = Manifest(cfg.manifest, cfg.tz)
         self.m.db.executescript(PP_SCHEMA)
-        self.tools = None if dry_run else meta.Tools()
+        self.tools = meta.Tools() if (not dry_run or self.pc.dry_run_sample) else None
+        self.candidates: list = []  # dry run: files the sample is picked from
         self.stats: dict[str, int] = {}
 
     def bump(self, k: str, n: int = 1) -> None:
@@ -392,6 +399,57 @@ class Exporter:
             if tmp is not None and tmp.exists():
                 tmp.unlink()
 
+    def pick_sample(self) -> list:
+        """Up to dry_run_sample files spread across the whole library, mostly ones that get something written."""
+        n = self.pc.dry_run_sample
+
+        def spread(items: list, k: int) -> list:
+            if k <= 0 or not items:
+                return []
+            if len(items) <= k:
+                return list(items)
+            return [items[int(i * len(items) / k)] for i in range(k)]
+
+        written = [c for c in self.candidates if c[5]]
+        plain = [c for c in self.candidates if not c[5]]
+        first = spread(written, min(len(written), n * 3 // 4 if plain else n))
+        return first + spread(plain, n - len(first))
+
+    def sample(self, report: Path) -> None:
+        """Dry run: really copy, write and check a sample of files - in a temporary folder, deleted afterwards -
+        so problems that only show while writing are found before the real run."""
+        picks = self.pick_sample()
+        if not picks:
+            return
+        tmp_root = self.cfg.triage.imagepipe_dir / f".ppexport-sample-{uuid.uuid4().hex[:8]}"
+        failed = 0
+        try:
+            with open(report, "w", newline="", encoding="utf-8") as fh, \
+                    Progress("Testing the writes on a sample", total=len(picks), unit="files") as prog:
+                w = csv.writer(fh)
+                w.writerow(["photo", "file", "outcome", "would write"])
+                for uid, name, f, plan, faces, summary in picks:
+                    prog.set_extra(name)
+                    dest = tmp_root / name
+                    try:
+                        note = self.copy_one(self.originals / name, dest, f.get("Hash"), plan, faces, f)
+                        w.writerow([uid, name, f"ok: {note}", "; ".join(summary)])
+                    except Exception as exc:  # noqa: BLE001 - recorded, the sample carries on
+                        failed += 1
+                        w.writerow([uid, name, f"FAILED: {type(exc).__name__}: {exc}"[:400], "; ".join(summary)])
+                        say(f"  sample: {name}: {exc}")
+                    finally:
+                        for p in (dest, meta.sidecar_for(dest)):
+                            if p.exists():
+                                p.unlink()
+                    prog.update()
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+        self.bump("sample-tested", len(picks))
+        if failed:
+            self.bump("sample-failed", failed)
+        say(f"Sample: {len(picks):,} tested, {failed:,} failed" + (f" - see {report}" if failed else ""))
+
     def write_sidecar(self, src: Path, dest: Path, args: list[str], regions: dict | None) -> None:
         """RAW: write into its .xmp sidecar (the original's sidecar copied first if it has one)."""
         side = meta.sidecar_for(dest)
@@ -431,9 +489,9 @@ class Exporter:
         copied: set[str] = set()
         try:
             self.api.login()
-            say("Listing PhotoPrism's photos...")
-            uids = self.api.photo_uids(False)
-            archived = self.api.photo_uids(True)
+            with Progress("Listing PhotoPrism's photos", unit="photos") as listing:  # shows straight away
+                uids = self.api.photo_uids(False, listing)
+                archived = self.api.photo_uids(True, listing)
             uids += [u for u in archived if u not in set(uids)]
             say(f"Photos in PhotoPrism: {len(uids):,} (archived {len(archived):,})")
             if self.limit:
@@ -477,6 +535,7 @@ class Exporter:
                             self.bump("missing")
                             continue
                         if self.dry:
+                            self.candidates.append((uid, name, f, fplan if summary else None, faces, summary))
                             w.writerow([uid, name, str(dest), "would copy", "; ".join(summary)])
                             self.bump("would-write" if summary else "would-copy")
                             if faces:
@@ -498,6 +557,8 @@ class Exporter:
                             w.writerow([uid, name, str(dest), f"error: {exc}"[:300], ""])
                     fh.flush()
                     prog.update()
+            if self.dry and self.pc.dry_run_sample:
+                self.sample(out_dir / "sample.csv")
             if not self.limit:
                 self.rest(copied, report.with_name(report.stem + "-other.csv"))
         except KeyboardInterrupt:
@@ -517,6 +578,11 @@ class Exporter:
 
     def rest(self, copied: set[str], report: Path) -> None:
         """Files in the originals that PhotoPrism doesn't hold as photos: to triage."""
+        with Progress("Looking for other files in the originals", unit="files") as look:
+            todo = self._other_files(copied, look)
+        self._copy_other(todo, report)
+
+    def _other_files(self, copied: set[str], look) -> list[str]:
         todo = []
         for root, dirs, files in os.walk(self.originals):
             rel_root = os.path.relpath(root, self.originals)
@@ -526,12 +592,16 @@ class Exporter:
             dirs.sort()
             for n in sorted(files):
                 rel = n if rel_root == "." else f"{rel_root}/{n}"
+                look.update(extra=rel)
                 if rel in copied or n.startswith(".ipc-"):
                     continue
                 if self.excluded(rel):
                     self.bump("left-out")
                     continue
                 todo.append(rel)
+        return todo
+
+    def _copy_other(self, todo: list[str], report: Path) -> None:
         say(f"Other files in the originals (for triage): {len(todo):,}")
         with open(report, "w", newline="", encoding="utf-8") as fh, \
                 Progress("Other files to triage", total=len(todo), unit="files") as prog:

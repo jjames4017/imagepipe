@@ -873,7 +873,8 @@ def test_plan_uses_ddmmyy_and_drops_it_from_the_name(env):
     r = rows(cfg)["file-cabinet:Uni/2001 & 2002 papers/Psyc 121/103 Let Shakespeare 120301.txt"]
     assert (r["name_date"], r["date_source"]) == ("2001-03-12", "filename")
     assert "120301" not in r["smartname"] and not r["smartname"].startswith("and")
-    assert r["smartname"] == "2002-papers-Psyc-121-103-Let-Shakespeare"  # 2002 isn't the date used: kept (#47)
+    # folder dates are always dropped (#49); a differing date stays only when it is in the file name
+    assert r["smartname"] == "papers-Psyc-121-103-Let-Shakespeare"
 
 
 # ------------------------------------------------- 0.3.8: #31-#33
@@ -1019,7 +1020,8 @@ def test_eml_date_header(tmp_path):
 
     p = tmp_path / "x.eml"
     p.write_bytes(EML)
-    assert eml_meta(str(p), "Australia/Brisbane") == {"meta_date": "2001-03-12 18:05:09", "meta_date_src": "email"}
+    # the sender's own time from the Date: header (#50), not converted to Brisbane time
+    assert eml_meta(str(p), "Australia/Brisbane") == {"meta_date": "2001-03-12 21:05:09", "meta_date_src": "email"}
     assert eml_meta(str(p)) == {"meta_date": "2001-03-12 21:05:09", "meta_date_src": "email"}
     p.write_bytes(b"From: a@b\r\nDate: not a date\r\n\r\nx")
     assert eml_meta(str(p), "Australia/Brisbane") == {}
@@ -1044,7 +1046,7 @@ def test_reread_ext_and_email_dates(env):
     assert res["to_read"] == res["reread_files"] == 1
     assert run_plan(cfg)["status"] == "finished"
     r = rows(cfg)["file-cabinet:Old Documents/Nanna, Father & Mum.eml"]
-    assert r["bucket"] == "email" and (r["name_date"], r["date_source"]) == ("2001-03-12_180509", "email")
+    assert r["bucket"] == "email" and (r["name_date"], r["date_source"]) == ("2001-03-12_210509", "email")
 
     with pytest.raises(ValueError):
         run_scan(cfg, src, reread="ext", reread_ext=[])
@@ -1118,3 +1120,13 @@ def test_plan_sends_odd_tiffs_to_specials(env):
     assert r["file-cabinet:scans/layers.tif"]["rule"] == "special-tiff-layered"
     assert r["file-cabinet:scans/plain.tif"]["bucket"] == "images"
     assert r["file-cabinet:scans/two.tif"]["dest_path"].startswith(str(vault / "filestack" / "sorted" / "specials" / "file cabinet"))
+
+
+def test_folder_dates_dropped_file_name_dates_kept(env):
+    cfg, vault = env
+    build(vault / "file cabinet", {"inbox - 20-2-2022/Thelma Reynolds 1984.txt": b"x\n"})
+    os.utime(vault / "file cabinet" / "inbox - 20-2-2022" / "Thelma Reynolds 1984.txt", (1442361600, 1442361600))
+    assert run_scan(cfg, cfg.triage.source("file-cabinet"))["status"] == "finished"
+    assert run_plan(cfg)["status"] == "finished"
+    r = rows(cfg)["file-cabinet:inbox - 20-2-2022/Thelma Reynolds 1984.txt"]
+    assert "2022" not in r["smartname"] and "Thelma-Reynolds" in r["smartname"]   # #49: folder date gone

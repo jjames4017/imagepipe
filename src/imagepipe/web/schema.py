@@ -24,7 +24,10 @@ TOP = [
     {"key": "manifest", "type": "path", "label": "Manifest database", "help": "ImagePipe's manifest (SQLite file)"},
     {"key": "log_dir", "type": "path", "label": "Log folder"},
     {"key": "reports_dir", "type": "path", "label": "Reports folder"},
-    {"key": "sources", "type": "sources", "label": "Catalogue sources",
+]
+
+CATALOGUE = [
+    {"key": "sources", "type": "sources", "label": "Catalogue sources", "top": True,
      "help": "Folders the catalogue reads (read-only)",
      "fields": [
          {"key": "name", "type": "str", "label": "Name"},
@@ -32,9 +35,6 @@ TOP = [
          {"key": "host_path", "type": "path", "label": "Host path (shown in reports)", "optional": True},
          {"key": "exclude", "type": "list", "label": "Exclude patterns", "optional": True},
      ]},
-]
-
-CATALOGUE = [
     {"key": "workers", "type": "int", "label": "Workers", "default": 8, "help": "Parallel readers"},
     {"key": "hash", "type": "choice", "label": "Hash", "choices": ["sha256", "none"], "default": "sha256"},
     {"key": "read_image_metadata", "type": "bool", "label": "Read image metadata", "default": True},
@@ -186,6 +186,9 @@ PPEXPORT = [
     {"key": "private_tag", "type": "str", "label": "Tag for private photos", "default": "Private"},
     {"key": "album_prefix", "type": "str", "label": "Albums go under this tag", "default": "Albums",
      "help": "Each album is written as a keyword and as <this>|<album> (digiKam/Lightroom tag tree)"},
+    {"key": "dry_run_sample", "type": "int", "label": "Dry run: test the writes on this many files", "default": 200,
+     "help": "The dry run also really copies, writes and checks this many files (spread across the library, "
+             "mostly ones that get something written) in a temporary folder, deleted afterwards. 0 = off"},
 ]
 
 SCHEMA = [

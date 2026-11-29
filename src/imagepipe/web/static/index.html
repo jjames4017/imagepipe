@@ -144,7 +144,9 @@
           <span class="muted">limit</span><input type="number" id="pp-limit" min="1" placeholder="all photos" style="width:120px"></div>
         <h2 style="margin-top:16px">Phase 2</h2>
         <p class="sub" id="p2-state"></p>
-        <div class="row"><span class="muted">Batch</span><input type="text" id="p2-batch" placeholder="next waiting" style="width:150px;min-width:150px"></div>
+        <div class="row"><span class="muted">Batch</span><input type="text" id="p2-batch" placeholder="next waiting" style="width:150px;min-width:150px">
+          <span class="muted">Number of batches</span><input type="text" id="p2-count" placeholder="1" title="a number, or all" style="width:90px;min-width:90px">
+          <span class="muted">(a number, or <b>all</b>; with a batch name only that batch runs)</span></div>
         <div class="row">
           <button class="b" data-job="phase2-find">Find photos, make batches</button>
           <button class="b danger" data-job="phase2-run">Run batch - moves files</button>
@@ -338,6 +340,7 @@ $$("[data-job]").forEach(b => b.onclick = async () => {
   if (["catalogue", "report", "export-csv"].includes(kind)) options.source = $("#c-source").value;
   if (kind === "catalogue") options.retry_errors = $("#c-retry").checked;
   if (kind.startsWith("phase2")) options.batch = $("#p2-batch").value;
+  if (kind === "phase2-run" && !options.batch) options.count = $("#p2-count").value.trim();
   if (kind === "triage-check-pdfs") options.limit = $("#pdf-limit").value;
   if (kind.startsWith("ppexport")) options.limit = $("#pp-limit").value;
   if (kind === "ppexport" && !confirm("Export from PhotoPrism " + (options.limit ? `(the first ${options.limit} photos)` : "(every photo)") +
@@ -348,7 +351,10 @@ $$("[data-job]").forEach(b => b.onclick = async () => {
       "are exported again; their earlier photos MOVE to sorted/excluded/pdf-reprocessed.")) return;
   if (kind === "triage-dedupe" && !confirm("Remove duplicates?\n\nIt MOVES every copy but one of each set of identical " +
       "files to sorted/excluded/triage-duplicate (nothing is deleted), and takes duplicate PDFs' pages out of ScanSplitter.")) return;
-  if (kind === "phase2-run" && !confirm("Run phase 2 on " + (options.batch || "the next waiting batch") +
+  const p2what = options.batch || (options.count && options.count !== "1" ?
+      (options.count.toLowerCase() === "all" ? "every waiting batch, one after another" : `the next ${options.count} batches, one after another`)
+      : "the next waiting batch");
+  if (kind === "phase2-run" && !confirm("Run phase 2 on " + p2what +
       "?\n\nIt MOVES that batch's photos from sorted/ into imagepipe/processing/, writes the ID into each kept file " +
       "(a checked copy is swapped in; RAW files get a sidecar), and moves exact duplicates and photos that don't decode " +
       "to sorted/excluded/.")) return;
@@ -648,9 +654,9 @@ function renderForm(data) {
       (sec.help ? `<div class="help" style="margin-bottom:8px">${esc(sec.help)}</div>` : ""));
     if (sec.optional) out.push(`<label class="inline"><input type="checkbox" data-enable="${esc(sec.section)}" ${present ? "checked" : ""}> use this section</label>`);
     for (const f of sec.fields) {
-      const path = sec.section ? [sec.section, f.key] : [f.key];
+      const path = sec.section && !f.top ? [sec.section, f.key] : [f.key];  // f.top: stored at the top level
       if (f.type === "sources") {
-        const recs = base[f.key] || [];
+        const recs = (f.top ? data : base)[f.key] || [];
         out.push(fieldRow(f, `<div data-list="${esc(path.join("."))}">${recs.map((r, i) => recordHtml(f, r, [...path, i])).join("")}</div>
           <button class="b" type="button" data-add="${esc(path.join("."))}">Add</button>`));
       } else if (f.type === "group") {
@@ -707,7 +713,9 @@ function renderForm(data) {
     if (t.matches("[data-addmap]")) { const p = t.dataset.addmap; $(`[data-map="${p}"]`).insertAdjacentHTML("beforeend", $(`[data-maptpl="${p}"]`).innerHTML); }
     if (t.matches("[data-add]")) {
       const p = t.dataset.add, [sec, key] = p.includes(".") ? p.split(".") : [null, p];
-      const f = SCHEMA.find(s => (s.section || null) === sec).fields.find(x => x.key === key);
+      // a top-level list (f.top) can sit on any tab, so look in every section
+      const f = sec ? SCHEMA.find(s => s.section === sec).fields.find(x => x.key === key)
+                    : SCHEMA.flatMap(s => s.fields).find(x => x.key === key && x.type === "sources");
       const list = $(`[data-list="${p}"]`);
       list.insertAdjacentHTML("beforeend", recordHtml(f, {}, [...p.split("."), list.children.length + Date.now()]));
     }
@@ -745,9 +753,9 @@ function collectForm() {
     if (sec.optional && !$(`[data-enable="${sec.section}"]`, card).checked) continue;
     const target = sec.section ? (data[sec.section] = {}) : data;
     for (const f of sec.fields) {
-      const path = (sec.section ? [sec.section, f.key] : [f.key]).join(".");
+      const path = (sec.section && !f.top ? [sec.section, f.key] : [f.key]).join(".");
       if (f.type === "sources") {
-        target[f.key] = $$(`[data-list="${path}"] > .rec`, card).map(rec => {
+        (f.top ? data : target)[f.key] = $$(`[data-list="${path}"] > .rec`, card).map(rec => {
           const r = {};
           $$("[data-path]", rec).forEach(el => { const k = el.dataset.path.split(".").pop(); const v = readValue(el);
             if (v === undefined || (el.dataset.optional && v === "") || (Array.isArray(v) && !v.length && k === "exclude")) return; r[k] = v; });

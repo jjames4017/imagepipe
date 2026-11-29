@@ -19,17 +19,22 @@ to the **Conflicts** tab. Stage 3 (PDFs) is triage's
 |---|---|---|
 | `imagepipe phase2 run --find-only` | Finds new photos, reads their dates, makes batches | No |
 | `imagepipe phase2 run [--batch NAME]` | The above, then one batch through stages 1, 2 and 4 | **Yes - moves and writes files** |
+| `imagepipe phase2 run --count N` / `--all` | The same for N batches, or every waiting batch, one after another; one notification at the end | **Yes - moves and writes files** |
 | `imagepipe phase2 status` | Batches, photos by status, conflicts waiting | No |
 | `imagepipe phase2 ready-check [--batch NAME]` | What each photo still needs before the library (a CSV report) | No |
 
 Run tab: **Phase 2** - *Find photos, make batches*, *Run batch - moves files*
-(asks first) and *Ready check*, with an optional batch name. Every step shows
+(asks first) and *Ready check*, with an optional batch name and **Number of
+batches** (a number, or `all`; empty = 1). Every step shows
 live progress; **Pause** and **Stop** work as for any job. A stopped run keeps
 everything done and the next run carries on with the same batch.
 
 Without `--batch`, a run takes the batch in progress, else the oldest waiting
 one (`pp-` batches from the PhotoPrism export first, undated batches last).
-One batch per run.
+One batch per run, unless a number of batches (or `all`) is given: then batches
+run one after another, each with its own report, and the run stops early when
+none is left, when a batch doesn't finish (it would be picked again - see its
+report), or on Stop. Photos waiting in the Conflicts tab don't stop it.
 
 ## What a run does
 
@@ -82,6 +87,8 @@ One batch per run.
    is written into `XMP-xmpMM:PreservedFileName` and kept in the manifest.
 7. **Burst check** - photos from one camera taken `burst_gap_seconds` or less
    apart, at least `burst_min` in a row, are flagged `burst`. Nothing is removed.
+   Only photos with a camera model count, and times of exactly 00:00:00 are
+   skipped (scans and guessed dates aren't bursts).
 
 Photos then wait in `processing/<batch>/` for stage 5. A photo with a conflict
 waits as `pending-conflict` until you resolve it in the Conflicts tab (see

@@ -257,6 +257,11 @@ def test_phase2_and_pdf_jobs_argv():
     from imagepipe.web.server import build_argv
 
     assert build_argv("triage-check-pdfs", {}) == ["triage", "check-pdfs"]
+    assert build_argv("phase2-run", {}) == ["phase2", "run"]
+    assert build_argv("phase2-run", {"count": "12"}) == ["phase2", "run", "--count", "12"]
+    assert build_argv("phase2-run", {"count": "All"}) == ["phase2", "run", "--all"]
+    with pytest.raises(ValueError):
+        build_argv("phase2-run", {"count": "lots"})
     assert build_argv("triage-check-pdfs", {"limit": "20"}) == ["triage", "check-pdfs", "--limit", "20"]
     with pytest.raises(ValueError):
         build_argv("triage-check-pdfs", {"limit": "0"})

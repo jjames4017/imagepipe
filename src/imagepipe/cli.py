@@ -207,19 +207,21 @@ def cmd_triage_dedupe(cfg, args) -> int:
     from imagepipe.triage.dedupe import run_dedupe
 
     _triage_cfg(cfg)
+    name = "Triage find duplicates (dry run)" if args.dry_run else "Triage remove duplicates"
+    after = " - nothing moved" if args.dry_run else ""
     try:
         result = run_dedupe(cfg, dry_run=args.dry_run)
     except Exception as exc:
         log.exception("Remove duplicates failed")
         print(f"ERROR: {exc}", file=sys.stderr)
-        notify.send(cfg.notify, "error", "Triage remove duplicates failed", str(exc), "failure")
+        notify.send(cfg.notify, "error", f"{name} failed{after}", str(exc), "failure")
         return 2
     body = ", ".join(f"{v:,} {k}" for k, v in sorted(result["stats"].items())) or "no duplicates"
     print(("Dry run - nothing moved: " if args.dry_run else "Remove duplicates: ") + body)
     if result["status"] == "finished":
-        notify.send(cfg.notify, "finished", "Triage remove duplicates finished", body, "success")
+        notify.send(cfg.notify, "finished", f"{name} finished{after}", body, "success")
         return 0
-    notify.send(cfg.notify, "error", "Triage remove duplicates interrupted", body, "warning")
+    notify.send(cfg.notify, "error", f"{name} interrupted{after}", body, "warning")
     return 130
 
 
@@ -227,15 +229,22 @@ def cmd_triage_reprocess_pdfs(cfg, args) -> int:
     from imagepipe.triage.pdfcheck import run_reprocess
 
     _triage_cfg(cfg)
+    name = "Triage reprocess PDFs (dry run)" if args.dry_run else "Triage reprocess PDFs"
+    after = " - nothing changed" if args.dry_run else ""
     try:
         result = run_reprocess(cfg, args.project, dry_run=args.dry_run)
     except Exception as exc:
         log.exception("Reprocess failed")
         print(f"ERROR: {exc}", file=sys.stderr)
+        notify.send(cfg.notify, "error", f"{name} failed{after}", str(exc), "failure")
         return 2
     body = ", ".join(f"{v:,} {k}" for k, v in sorted(result["stats"].items())) or "nothing to reprocess"
     print(("Dry run - nothing changed: " if args.dry_run else "Reprocess: ") + body)
-    return 0 if result["status"] == "finished" else 130
+    if result["status"] == "finished":
+        notify.send(cfg.notify, "finished", f"{name} finished{after}", body, "success")
+        return 0
+    notify.send(cfg.notify, "error", f"{name} interrupted{after}", body, "warning")
+    return 130
 
 
 def cmd_triage_pdf_projects(cfg, args) -> int:
@@ -324,9 +333,11 @@ def cmd_photoprism_export(cfg, args) -> int:
     body = ", ".join(f"{v:,} {k}" for k, v in sorted(result["stats"].items())) or "nothing to do"
     print(("Dry run - nothing copied: " if args.dry_run else "PhotoPrism export: ") + body)
     if result["status"] == "finished":
-        notify.send(cfg.notify, "finished", f"{name} finished", body, "success")
+        notify.send(cfg.notify, "finished", f"{name} finished" + (" - nothing copied" if args.dry_run else ""),
+                    body, "success")
         return 0
-    notify.send(cfg.notify, "error", f"{name} interrupted", body, "warning")
+    notify.send(cfg.notify, "error", f"{name} interrupted" + (" - nothing copied" if args.dry_run else ""),
+                body, "warning")
     return 130
 
 
@@ -336,6 +347,28 @@ def cmd_phase2_run(cfg, args) -> int:
 
     if cfg.triage is not None:
         _triage_cfg(cfg)
+    if args.count is not None or args.all:
+        if args.batch or args.find_only:
+            print("ERROR: --count/--all can't be combined with --batch or --find-only", file=sys.stderr)
+            return 2
+        if args.count is not None and args.count < 1:
+            print("ERROR: --count must be 1 or more", file=sys.stderr)
+            return 2
+        from imagepipe.phase2.run import run_batches
+        try:
+            res = run_batches(cfg, None if args.all else args.count)
+        except Phase2Error as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        body = f"{len(res['batches'])} batch(es)" + (f" ({res['batches'][0]} to {res['batches'][-1]})"
+                                                     if res["batches"] else "") + ": " + \
+            (", ".join(f"{v:,} {k}" for k, v in sorted(res["stats"].items())) or "nothing to do")
+        print(body)
+        if res["status"] == "finished":
+            notify.send(cfg.notify, "finished", "ImagePipe phase 2 batches finished", body, "success")
+            return 0
+        notify.send(cfg.notify, "error", f"ImagePipe phase 2 batches {res['status']}", body, "warning")
+        return 130 if res["status"] == "interrupted" else 1
     try:
         result = run_phase2(cfg, batch=args.batch, find_only=args.find_only)
     except Phase2Error as exc:
@@ -529,6 +562,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr = p2sub.add_parser("run", help="find new photos, make batches, and take one batch through stages 1, 2 and 4")
     pr.add_argument("--batch", help="this batch (default: the one in progress, else the oldest waiting)")
     pr.add_argument("--find-only", action="store_true", help="only find photos and make batches; move nothing")
+    many = pr.add_mutually_exclusive_group()
+    many.add_argument("--count", type=int, help="run this many batches one after another")
+    many.add_argument("--all", action="store_true", help="run every waiting batch one after another")
     pr.set_defaults(func=cmd_phase2_run)
     ps = p2sub.add_parser("status", help="batches, photos by status, conflicts waiting")
     ps.set_defaults(func=cmd_phase2_status)
