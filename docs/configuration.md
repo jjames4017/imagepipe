@@ -91,3 +91,23 @@ only new IDs/photos use the new value; existing ones keep theirs.
 The PDF check's setting is in the `triage` section: `pdf_text_words` (default
 7) - see [Check PDFs](stages/triage.md#check-pdfs). (`pdf_photo_coverage` and
 `pdf_text_chars` from 0.5.0-0.5.1 are still accepted but no longer used.)
+
+## `phase3`
+
+Optional. See [Phase 3](stages/phase3.md). Uses `tools.ml` (imagepipe-ml) and,
+if set, `tools.ollama`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `auto_similarity` | `97` | % - a duplicate is moved automatically at or above this on both checks |
+| `review_similarity` | `90` | % - from here up to `auto_similarity` it goes to review; below, photos are different |
+| `classify_auto` | `90` | % sure - a screenshot/meme/document call is applied automatically at or above this (never for photos with your work) |
+| `classify_review` | `60` | % sure - below this Ollama is asked (if set up), else it goes to review as uncertain |
+| `ocr_words` | `20` | Words read on an image that support a document call |
+| `min_free_gpu_mb` | `3000` | Phase 3 won't start with less free GPU memory on imagepipe-ml |
+| `use_ollama` | `true` | Ask Ollama about unsure images |
+| `ml_batch` | `32` | Images per call to imagepipe-ml |
+| `workers` | `6` | Threads preparing images |
+
+`tools.ml.url` - imagepipe-ml, e.g. `http://10.10.1.30:8030`.
+`tools.ollama.url`, `tools.ollama.model` - e.g. `http://10.10.1.30:11434`, `qwen2.5vl:7b`.

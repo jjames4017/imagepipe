@@ -71,6 +71,7 @@ class Config:
     tools: "ToolsConfig | None" = None
     phase2: "Phase2Config | None" = None
     photoprism_export: "PPExportConfig | None" = None
+    phase3: "Phase3Config | None" = None
     id_prefix: str = "IP"                                         # new pipeline IDs start with this
     id_prefixes_earlier: list[str] = field(default_factory=list)  # still recognised in names and metadata
 
@@ -148,13 +149,14 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         raise ConfigError("notify.events must be a list of event names, e.g. [finished, error]")
 
     known_top = {"timezone", "manifest", "log_dir", "reports_dir", "sources", "catalogue", "notify", "triage",
-                 "tools", "phase2", "photoprism_export", "id_prefix", "id_prefixes_earlier"}
+                 "tools", "phase2", "photoprism_export", "id_prefix", "id_prefixes_earlier", "phase3"}
     unknown = {str(k) for k in data} - known_top
     if unknown:
         raise ConfigError(f"Unknown top-level key(s): {', '.join(sorted(unknown))}")
 
     from imagepipe import ids
     from imagepipe.phase2.config import parse_phase2
+    from imagepipe.phase3.config import parse_phase3
     from imagepipe.ppexport import parse_ppexport
     from imagepipe.tools import parse_tools
     from imagepipe.triage.config import parse_triage
@@ -183,4 +185,5 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         tools=parse_tools(data.get("tools")),
         phase2=parse_phase2(data.get("phase2")),
         photoprism_export=parse_ppexport(data.get("photoprism_export")),
+        phase3=parse_phase3(data.get("phase3")),
     )

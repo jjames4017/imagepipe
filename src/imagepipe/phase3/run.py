@@ -1,0 +1,648 @@
+"""Phase 3: stage 5 (classify), stage 6 (similar duplicates) and RAW working copies, one batch at a time,
+for batches phase 2 has finished. PhotoPrism batches (pp-) first, as in phase 2.
+
+Stage 5 - is it a photo? File clues (screenshot names, exact screen sizes, no camera), the image model's
+scores (SigLIP 2 on imagepipe-ml), OCR words for documents, and Ollama for the images the model is unsure
+about. Screenshots -> excluded/06-screenshot, memes and graphics -> excluded/07-meme-graphic, documents ->
+sorted/documents, can't tell -> sorted/quarantine/uncertain. A sure call (>= classify_auto) is applied
+automatically; anything else goes to the Review tab. Photos carrying your work (named faces, albums,
+keywords, captions, a rating) are never moved automatically - they go to review.
+
+Stage 6 - similar duplicates, against every earlier photo: candidates by the image model's fingerprint, then
+confirmed with perceptual hashes in all 8 rotations/mirrors. At or above auto_similarity on both, the
+weaker copy is merged into the better one and moved to excluded/08-size-dup; from review_similarity it goes
+to review. Crops (one image inside another, found by feature matching) always go to review. Burst shots are
+never duplicates of each other. A small photo with no bigger match goes to excluded/09-small-no-match and
+is checked again against every later batch (a bigger match moves it to 08-size-dup).
+
+RAW working copies - the camera JPEG of a RAW+JPEG pair, else the full-size preview inside the RAW, else a
+darktable render; it gets its own ID, linked to the RAW, which goes to sorted/raw-processed.
+
+A dry run moves nothing: every decision is listed, marked automatic or review, in the report and on the
+Review tab (read-only there).
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import shutil
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+from imagepipe import ids
+from imagepipe.detect import RAW_EXT, extension
+from imagepipe.fspath import to_db
+from imagepipe.phase2 import meta
+from imagepipe.phase2.run import Phase2, Phase2Error, say
+from imagepipe.phase3 import features as ft
+from imagepipe.phase3.config import Phase3Config
+from imagepipe.progress import Progress
+
+STAGE = "phase3"
+P3_SCHEMA = """
+CREATE TABLE IF NOT EXISTS p3_batches (
+    name     TEXT PRIMARY KEY,
+    status   TEXT,          -- done
+    dry_at   TEXT,
+    done_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS p3_files (
+    file_id   INTEGER PRIMARY KEY,
+    emb       BLOB,          -- image model fingerprint, float16
+    hashes    TEXT,          -- JSON: 8 dHash values (as hex), one per rotation/mirror
+    scores    TEXT,          -- JSON: % per class
+    cls       TEXT,          -- photo | screenshot | meme | document | uncertain
+    cls_conf  REAL,
+    cls_how   TEXT,          -- what decided it
+    ocr_words INTEGER,
+    updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS reviews (
+    id         INTEGER PRIMARY KEY,
+    kind       TEXT NOT NULL,   -- classify | duplicate | crop | small
+    file_id    INTEGER NOT NULL,
+    other_id   INTEGER,         -- duplicate/crop: the copy that would be kept
+    proposal   TEXT NOT NULL,   -- where the file would go, e.g. 06-screenshot, 08-size-dup
+    detail     TEXT,            -- JSON: scores and reasons
+    auto       INTEGER NOT NULL DEFAULT 0,  -- 1 = would be done automatically (dry run)
+    dry        INTEGER NOT NULL DEFAULT 0,  -- 1 = from a dry run (read-only)
+    status     TEXT NOT NULL,   -- pending | accepted | rejected | dry
+    batch      TEXT,
+    created_at TEXT,
+    decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reviews_status ON reviews (status, dry);
+CREATE INDEX IF NOT EXISTS idx_reviews_file ON reviews (file_id);
+"""
+DEST = {"screenshot": "06-screenshot", "meme": "07-meme-graphic"}
+BURST_SECONDS = 5
+
+
+def has_human_work(md: dict) -> bool:
+    """Named faces, keywords/albums, captions, a title or a rating - work someone did on this photo."""
+    regions = md.get("regions") or {}
+    named = any(r.get("Name") for r in (regions.get("RegionList") or []) if isinstance(r, dict))
+    return bool(named or md.get("keywords") or md.get("captions") or md.get("title") or (md.get("rating") or 0) > 0)
+
+
+class Phase3(Phase2):
+    def __init__(self, cfg, dry_run: bool = False):
+        super().__init__(cfg)
+        self.p3: Phase3Config = cfg.phase3 or Phase3Config()
+        self.dry = dry_run
+        self.m.db.executescript(P3_SCHEMA)
+        have = {r[1] for r in self.m.db.execute("PRAGMA table_info(files)")}
+        if "derived_from" not in have:  # a RAW working copy points at its RAW
+            self.m.db.execute("ALTER TABLE files ADD COLUMN derived_from INTEGER")
+        self.m.db.commit()
+        tools = cfg.tools
+        self.ml = ft.ML(tools.ml.url if tools else "")
+        self.ollama = (tools.ollama.url, tools.ollama.model) if tools and tools.ollama.url and \
+            tools.ollama.model and self.p3.use_ollama else None
+        self.rows_out: list = []
+        self.pool_ids: list[int] = []
+        self.pool = None
+
+    # -- checks -------------------------------------------------------------------------------
+    def gpu_check(self) -> None:
+        h = self.ml.health()
+        gpu = h.get("gpu")
+        if gpu is None:
+            say("imagepipe-ml has no GPU - it runs on the CPU, which is slow.")
+            return
+        say(f"imagepipe-ml: {h.get('model')} on {gpu['name']}, {gpu['free_mb']:,} of {gpu['total_mb']:,} MB free")
+        if gpu["free_mb"] < self.p3.min_free_gpu_mb:
+            raise Phase2Error(f"Only {gpu['free_mb']:,} MB of GPU memory is free; phase 3 needs at least "
+                              f"{self.p3.min_free_gpu_mb:,} MB (Settings > Phase 3). Check what else is using the "
+                              "GPU (nvidia-smi on the host) and try again.")
+
+    # -- which batches ----------------------------------------------------------------------
+    def waiting_batches(self) -> list[str]:
+        return [r[0] for r in self.m.db.execute(
+            "SELECT b.name FROM batches b LEFT JOIN p3_batches p ON p.name=b.name WHERE b.status='processed' AND "
+            "COALESCE(p.status, '') != 'done' ORDER BY b.name NOT LIKE 'pp-%', b.month IS NULL, b.name")]
+
+    # -- features ------------------------------------------------------------------------------
+    def features(self, rows: list) -> None:
+        """Fingerprint, hashes and class scores for photos that don't have them yet."""
+        todo = [r for r in rows if not self.m.db.execute(
+            "SELECT 1 FROM p3_files WHERE file_id=? AND emb IS NOT NULL", (r["id"],)).fetchone()]
+        if not todo:
+            return
+        import numpy as np
+
+        def prep(r):
+            try:
+                im = ft.load(r["current_path"])
+                return r, ft.jpeg_b64(im), ft.hashes8(im), None
+            except Exception as exc:  # noqa: BLE001 - recorded, the run carries on
+                return r, None, None, f"{type(exc).__name__}: {exc}"
+
+        with ThreadPoolExecutor(self.p3.workers) as pool, \
+                Progress(f"Stage 5/6 image model {self.batch}", total=len(todo)) as prog:
+            for start in range(0, len(todo), self.p3.ml_batch):
+                chunk = list(pool.map(prep, todo[start:start + self.p3.ml_batch]))
+                ok = [c for c in chunk if c[1] is not None]
+                for r, _b, _h, err in chunk:
+                    if err:
+                        self.m.event(self.run_id, r["id"], STAGE, "unreadable", err)
+                        self.stats["unreadable"] += 1
+                if ok:
+                    embs, logits = self.ml.embed([c[1] for c in ok])
+                    for (r, _b, hs, _e), emb, lg in zip(ok, embs, logits):
+                        self.m.db.execute(
+                            "INSERT INTO p3_files (file_id, emb, hashes, scores, updated_at) VALUES (?, ?, ?, ?, ?) "
+                            "ON CONFLICT(file_id) DO UPDATE SET emb=excluded.emb, hashes=excluded.hashes, "
+                            "scores=excluded.scores, updated_at=excluded.updated_at",
+                            (r["id"], np.asarray(emb, dtype=np.float16).tobytes(), json.dumps([f"{h:016x}" for h in hs]),
+                             json.dumps(ft.class_scores(lg)), self.m.now()))
+                self.m.db.commit()
+                prog.update(len(chunk), extra=chunk[-1][0]["current_path"].rsplit("/", 1)[-1])
+
+    def p3row(self, file_id: int):
+        return self.m.db.execute("SELECT * FROM p3_files WHERE file_id=?", (file_id,)).fetchone()
+
+    # -- stage 5 ---------------------------------------------------------------------------------
+    def classify(self, r, md: dict) -> dict:
+        """{cls, conf, how, action: keep|auto|review, dest}"""
+        p = self.p3row(r["id"])
+        scores = json.loads(p["scores"]) if p and p["scores"] else {"photo": 100.0}
+        cls = max(scores, key=scores.get)
+        conf = scores[cls]
+        how = ["image model"]
+        name = Path(self.original_path(r["id"]) or r["current_path"]).name
+        w, h = r["width"] or 0, r["height"] or 0
+        camera = bool((md.get("make") or md.get("model") or r["camera_model"] or "").strip())
+        if ft.SCREENSHOT_NAME.search(name):
+            cls, conf = "screenshot", max(conf if cls == "screenshot" else 0.0, 95.0)
+            how.append("name says screenshot")
+        elif (w, h) in ft.SCREEN_SIZES and not camera and extension(name) in ("png", "jpg", "jpeg", "heic", "webp"):
+            if cls in ("screenshot", "photo"):
+                cls, conf = "screenshot", max(scores.get("screenshot", 0.0) + 30.0, conf if cls == "screenshot" else 0)
+                conf = min(conf, 97.0)
+                how.append(f"exact screen size {w}x{h}, no camera")
+        if cls != "photo" and camera:
+            conf *= 0.7
+            how.append("has camera EXIF")
+        words = None
+        if cls == "document" or (cls == "meme" and conf < self.p3.classify_auto):
+            words = ft.ocr_words(r["current_path"])
+            if cls == "document":
+                if words >= self.p3.ocr_words:
+                    conf = min(99.0, conf + 15.0)
+                    how.append(f"{words} words read")
+                elif words < 5:
+                    conf *= 0.6
+                    how.append(f"only {words} words read")
+        decided_by_ollama = False
+        if cls != "photo" and conf < self.p3.classify_review and self.ollama:
+            try:
+                ans = ft.ask_ollama(self.ollama[0], self.ollama[1], ft.load(r["current_path"], 768))
+                how.append(f"Ollama: {ans['category'] or '?'} ({ans['confidence']}) {ans['why']}".strip())
+                self.stats["asked-ollama"] += 1
+                if ans["category"] and ans["confidence"] != "low":
+                    cls = ans["category"]
+                    conf = {"high": 92.0, "medium": 75.0}[ans["confidence"]]
+                    decided_by_ollama = True
+            except ft.MLError as exc:
+                how.append(f"Ollama not reachable: {exc}")
+        if cls == "photo":
+            action, dest = "keep", None
+        elif conf < self.p3.classify_review and not decided_by_ollama:
+            cls, action, dest = "uncertain", "review", "quarantine/uncertain"
+        else:
+            dest = "documents" if cls == "document" else DEST[cls]
+            action = "auto" if conf >= self.p3.classify_auto else "review"
+            if action == "auto" and has_human_work(md):
+                action = "review"
+                how.append("has your work (faces/albums/keywords/captions/rating) - review only")
+        self.m.db.execute("UPDATE p3_files SET cls=?, cls_conf=?, cls_how=?, ocr_words=? WHERE file_id=?",
+                          (cls, round(conf, 1), "; ".join(how), words, r["id"]))
+        return {"cls": cls, "conf": round(conf, 1), "how": "; ".join(how), "action": action, "dest": dest,
+                "scores": {k: round(v, 1) for k, v in scores.items()}}
+
+    def dest_dir(self, dest: str) -> tuple[Path, str]:
+        if dest == "documents":
+            return self.tc.bucket_dir("documents"), "05-document"
+        if dest == "quarantine/uncertain":
+            return self.tc.bucket_dir("quarantine/uncertain"), "13-uncertain"
+        return self.excluded / dest, dest
+
+    # -- stage 6 ---------------------------------------------------------------------------------
+    def load_pool(self, batch: str, done_batches: list[str]) -> None:
+        """Fingerprints of the photos this batch is compared with: kept photos of finished batches (and of
+        batches earlier in this run), plus small photos waiting in 09-small-no-match."""
+        import numpy as np
+
+        names = list(done_batches)
+        q = ("SELECT f.id, p.emb FROM files f JOIN p3_files p ON p.file_id=f.id WHERE p.emb IS NOT NULL AND "
+             "f.batch != ? AND ((f.status IN ('processed', 'pending-conflict') AND "
+             f"f.batch IN (SELECT name FROM p3_batches WHERE status='done'{' OR name IN (' + ','.join('?' * len(names)) + ')' if names else ''})) "
+             "OR (f.status='excluded' AND f.excluded_reason LIKE '09-small-no-match%'))")
+        rows = self.m.db.execute(q, (batch, *names)).fetchall()
+        self.pool_ids = [r[0] for r in rows]
+        self.pool = np.frombuffer(b"".join(r[1] for r in rows), dtype=np.float16).reshape(len(rows), -1) \
+            if rows else None
+
+    def candidates(self, emb, floor: float) -> list[tuple[int, float]]:
+        import numpy as np
+
+        if self.pool is None or not len(self.pool_ids):
+            return []
+        out = []
+        q = emb.astype(np.float32)
+        for start in range(0, len(self.pool_ids), 20000):
+            sims = self.pool[start:start + 20000].astype(np.float32) @ q
+            for i in np.nonzero(sims >= floor)[0]:
+                out.append((self.pool_ids[start + int(i)], float(sims[i]) * 100.0))
+        return sorted(out, key=lambda x: -x[1])
+
+    def burst_pair(self, a, b) -> bool:
+        if not (a["camera_model"] and a["camera_model"] == b["camera_model"] and a["date_taken"] and b["date_taken"]):
+            return False
+        ta, tb = meta.to_utc(a["date_taken"], None), meta.to_utc(b["date_taken"], None)
+        return ta is not None and tb is not None and abs((ta - tb).total_seconds()) <= BURST_SECONDS
+
+    def similar(self, r, batch_kept: list) -> dict | None:
+        """The best duplicate/crop match for r, or None: {other, sim, hash, emb, kind, action}"""
+        import numpy as np
+
+        p = self.p3row(r["id"])
+        if p is None or p["emb"] is None:
+            return None
+        emb = np.frombuffer(p["emb"], dtype=np.float16)
+        hs = [int(x, 16) for x in json.loads(p["hashes"])]
+        floor = self.p3.review_similarity / 100.0
+        cands = self.candidates(emb, floor)
+        for oid in batch_kept:  # earlier photos of this batch
+            op = self.p3row(oid)
+            if op is not None and op["emb"] is not None:
+                s = float(np.frombuffer(op["emb"], dtype=np.float16).astype(np.float32) @ emb.astype(np.float32)) * 100
+                if s >= floor * 100:
+                    cands.append((oid, s))
+        best = None
+        for oid, esim in sorted(cands, key=lambda x: -x[1])[:10]:
+            o = self.row(oid)
+            if o is None or self.burst_pair(r, o) or (o["status"] == "excluded" and
+                                                      not (o["excluded_reason"] or "").startswith("09-small")):
+                continue  # gone meanwhile (moved earlier in this run)
+            op = self.p3row(oid)
+            ohs = [int(x, 16) for x in json.loads(op["hashes"])]
+            hsim = ft.hash_similarity(ohs, hs)
+            if hsim >= self.p3.review_similarity:
+                auto = hsim >= self.p3.auto_similarity and esim >= self.p3.auto_similarity
+                m = {"other": o, "emb": round(esim, 1), "hash": round(hsim, 1), "kind": "duplicate",
+                     "sim": round(min(esim, hsim), 1), "action": "auto" if auto else "review"}
+            else:  # same scene by the model, different by the hash: one may be a crop of the other
+                small, big = (r, o) if (r["width"] or 0) * (r["height"] or 0) <= (o["width"] or 0) * (o["height"] or 0) \
+                    else (o, r)
+                cm = ft.crop_match(small["current_path"], big["current_path"]) if esim >= floor * 100 else 0.0
+                if cm < 50:
+                    continue
+                m = {"other": o, "emb": round(esim, 1), "hash": round(hsim, 1), "crop": cm, "kind": "crop",
+                     "sim": round(esim, 1), "action": "review"}
+            if best is None or (m["kind"], m["sim"]) > (best["kind"], best["sim"]):  # 'duplicate' > 'crop'
+                best = m
+        return best
+
+    # -- RAW working copies ------------------------------------------------------------------------
+    def raw_working_copy(self, r, batch_rows: list) -> str:
+        """Returns what was done (for the report)."""
+        orig = Path(self.first_name(r) or self.original_path(r["id"]) or r["current_path"])
+
+        def key(row, name):  # same folder (under its category) and the same name before any renaming
+            return (str(Path(row["rel_path"] or "").parent), Path(name).stem.lower())
+
+        pair = None
+        for o in batch_rows:
+            if o["id"] == r["id"] or extension(o["current_path"]) not in ("jpg", "jpeg"):
+                continue
+            oname = self.first_name(o) or self.original_path(o["id"]) or o["current_path"]
+            if key(o, oname) == key(r, orig.name) and (not (o["date_taken"] and r["date_taken"]) or
+                                                       o["date_taken"][:16] == r["date_taken"][:16]):
+                pair = o
+                break
+        raw_dir = self.tc.bucket_dir("raw-processed")
+        if pair is not None:
+            if not self.dry:
+                self.exclude(r, "15-raw", "RAW+JPEG pair: the camera JPEG is the working copy",
+                             keeper_id=pair["pipeline_id"], dest_dir=raw_dir)
+            self.stats["raw-paired"] += 1
+            return f"RAW+JPEG pair: working copy {pair['pipeline_id']}"
+        tmp = Path(tempfile.mkdtemp(prefix="ip-raw-"))
+        try:
+            src = None
+            for tag in ("JpgFromRaw", "PreviewImage", "OtherImage"):
+                out = tmp / f"{tag}.jpg"
+                with open(out, "wb") as fh:
+                    subprocess.run(["exiftool", "-b", f"-{tag}", r["current_path"]], stdout=fh,
+                                   stderr=subprocess.DEVNULL, timeout=120)
+                if out.stat().st_size > 10000:
+                    try:
+                        from PIL import Image
+
+                        with Image.open(out) as im:
+                            pw, ph = im.size
+                        rw, rh = r["width"] or 0, r["height"] or 0
+                        if rw and rh and pw * ph >= 0.9 * rw * rh:
+                            src, how = out, f"full-size preview ({tag})"
+                            break
+                    except Exception:  # noqa: BLE001 - not a usable preview
+                        pass
+            if src is None and shutil.which("darktable-cli"):
+                out = tmp / "render.jpg"
+                subprocess.run(["darktable-cli", r["current_path"], str(out), "--core", "--conf",
+                                "plugins/imageio/format/jpeg/quality=95"], capture_output=True, timeout=600)
+                if out.exists() and out.stat().st_size > 10000:
+                    src, how = out, "darktable render"
+            if src is None:
+                self.flag(r["id"], "raw-no-working-copy", "no camera JPEG, no full-size preview, no darktable")
+                return "no working copy possible (left in place, flagged)"
+            if self.dry:
+                self.stats["raw-would-copy"] += 1
+                return f"would make a working copy from the {how}"
+            pid = ids.new_id()
+            dest = Path(r["current_path"]).with_name(f"{pid}.jpg")
+            from PIL import Image
+
+            with Image.open(src) as im:
+                im.convert("RGB").save(dest, "JPEG", quality=95)
+            subprocess.run(["exiftool", "-q", "-m", "-overwrite_original", "-TagsFromFile", r["current_path"],
+                            "-all:all", "-Orientation=", f"-XMP-dc:Identifier={pid}",
+                            f"-XMP-xmpMM:PreservedFileName={orig.name}", str(dest)], capture_output=True, timeout=120)
+            with Image.open(dest) as im:
+                w, h = im.size
+            cols = {k: r[k] for k in r.keys() if k not in ("id",)}
+            cols.update(pipeline_id=pid, id_source="new", current_path=to_db(str(dest)), ext="jpg", kind="image",
+                        size=dest.stat().st_size, width=w, height=h, sha256=meta.sha256_file(dest),
+                        sha256_written=None, status="processed", stage="written", derived_from=r["id"],
+                        rel_path=to_db(str(Path(r["rel_path"]).with_name(f"{pid}.jpg"))) if r["rel_path"] else None,
+                        created_at=self.m.now(), updated_at=self.m.now())
+            cols = {k: v for k, v in cols.items() if k in {c[1] for c in self.m.db.execute("PRAGMA table_info(files)")}}
+            self.m.db.execute(f"INSERT INTO files ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                              tuple(cols.values()))
+            self.exclude(self.row(r["id"]), "15-raw", f"working copy made ({how})", keeper_id=pid, dest_dir=raw_dir)
+            self.stats["raw-working-copies"] += 1
+            return f"working copy {pid} from the {how}"
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # -- doing it ---------------------------------------------------------------------------------
+    def review(self, kind: str, r, proposal: str, detail: dict, auto: bool, other=None) -> None:
+        self.m.db.execute("INSERT INTO reviews (kind, file_id, other_id, proposal, detail, auto, dry, status, batch, "
+                          "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          (kind, r["id"], other["id"] if other is not None else None, proposal, json.dumps(detail),
+                           1 if auto else 0, 1 if self.dry else 0, "dry" if self.dry else "pending", self.batch,
+                           self.m.now()))
+        if not self.dry:
+            self.flag(r["id"], "review", f"{kind}: {proposal}")
+
+    def keeper_of(self, a, b) -> tuple:
+        ma = meta.read_meta(self.tools.r, a["current_path"])
+        mb = meta.read_meta(self.tools.r, b["current_path"])
+        return ((a, ma), (b, mb)) if self.score(a, ma) >= self.score(b, mb) else ((b, mb), (a, ma))
+
+    def apply_duplicate(self, keep, kmd, lose, lmd, sim: float, reason: str = "08-size-dup") -> None:
+        self._merge_into(keep, kmd, [(lose, lmd)])
+        self.exclude(self.row(lose["id"]), reason, f"similar to {keep['pipeline_id']} ({sim:.1f}%)",
+                     keeper_id=keep["pipeline_id"], similarity=sim)
+        self.add_copy(keep["id"], self.original_path(lose["id"]) or lose["current_path"], "duplicate", lose["id"])
+
+    def batch_run(self, batch: str, done_batches: list[str], report_rows: list) -> None:
+        self.batch = batch
+        rows = self.m.db.execute("SELECT * FROM files WHERE batch=? AND status IN ('processed', 'pending-conflict') "
+                                 "ORDER BY id", (batch,)).fetchall()
+        say(f"Batch {batch}: {len(rows):,} photos")
+        # RAW working copies first: the copy (a JPEG) then goes through stages 5 and 6 like any photo
+        raws = [r for r in rows if extension(r["current_path"]) in RAW_EXT and r["derived_from"] is None]
+        for r in raws:
+            what = self.raw_working_copy(r, rows)
+            report_rows.append([batch, r["pipeline_id"], r["current_path"], "raw", what, "auto", ""])
+        if raws and not self.dry:
+            self.m.db.commit()
+            rows = self.m.db.execute("SELECT * FROM files WHERE batch=? AND status IN ('processed', "
+                                     "'pending-conflict') ORDER BY id", (batch,)).fetchall()
+        # biggest first: a smaller copy then finds its bigger original already checked
+        rows = sorted((r for r in rows if extension(r["current_path"]) not in RAW_EXT),
+                      key=lambda r: (-(r["width"] or 0) * (r["height"] or 0), r["id"]))
+        self.features(rows)
+        self.load_pool(batch, done_batches)
+        kept: list[int] = []
+        with Progress(f"Stage 5/6 decisions {batch}", total=len(rows)) as prog:
+            for r in rows:
+                prog.update(extra=Path(r["current_path"]).name)
+                r = self.row(r["id"])
+                if r["status"] not in ("processed", "pending-conflict"):
+                    continue  # already moved (the loser of an earlier pair in this batch)
+                md = meta.read_meta(self.tools.r, r["current_path"])
+                c = self.classify(r, md)
+                if c["action"] != "keep":
+                    detail = {"class": c["cls"], "confidence": c["conf"], "how": c["how"], "scores": c["scores"]}
+                    report_rows.append([batch, r["pipeline_id"], r["current_path"], f"classify: {c['cls']}",
+                                        c["dest"], c["action"], json.dumps(detail)])
+                    if self.dry:
+                        self.review("classify", r, c["dest"], detail, c["action"] == "auto")
+                        self.stats[f"would-{c['action']}:{c['dest']}"] += 1
+                        continue
+                    if c["action"] == "auto":
+                        d, reason = self.dest_dir(c["dest"])
+                        self.exclude(r, reason, f"{c['cls']} ({c['conf']}%): {c['how']}"[:300], dest_dir=d)
+                        continue
+                    self.review("classify", r, c["dest"], detail, False)
+                    self.stats[f"review:{c['dest']}"] += 1
+                    continue  # waiting for review: not used as a duplicate keeper meanwhile
+                m = self.similar(r, kept)
+                if m is not None:
+                    o = m["other"]
+                    (keep, kmd), (lose, lmd) = self.keeper_of(r, o)
+                    if o["status"] == "excluded":  # a small photo waiting in 09: the bigger one wins
+                        (keep, kmd), (lose, lmd) = ((r, md), (o, meta.read_meta(self.tools.r, o["current_path"])))
+                    detail = {k: v for k, v in m.items() if k != "other"} | {
+                        "keep": keep["pipeline_id"], "keep_size": f"{keep['width']}x{keep['height']}",
+                        "lose_size": f"{lose['width']}x{lose['height']}"}
+                    report_rows.append([batch, lose["pipeline_id"], lose["current_path"], m["kind"], "08-size-dup",
+                                        m["action"], json.dumps(detail)])
+                    if self.dry:
+                        self.review(m["kind"], lose, "08-size-dup", detail, m["action"] == "auto", other=keep)
+                        self.stats[f"would-{m['action']}:{m['kind']}"] += 1
+                        kept.append(r["id"])
+                        continue
+                    if m["action"] == "auto":
+                        self.apply_duplicate(keep, kmd, lose, lmd, m["sim"])
+                        if keep["id"] == r["id"]:
+                            kept.append(r["id"])
+                        continue
+                    self.review(m["kind"], lose, "08-size-dup", detail, False, other=keep)
+                    self.stats[f"review:{m['kind']}"] += 1
+                    kept.append(r["id"])
+                    continue
+                # small, with no bigger match
+                long_edge = max(r["width"] or 0, r["height"] or 0)
+                if long_edge and long_edge < self.p2.low_res_pixels:
+                    human = has_human_work(md)
+                    action = "review" if human else "auto"
+                    detail = {"long_edge": long_edge, "human_work": human}
+                    report_rows.append([batch, r["pipeline_id"], r["current_path"], "small, no bigger match",
+                                        "09-small-no-match", action, json.dumps(detail)])
+                    if self.dry:
+                        self.review("small", r, "09-small-no-match", detail, action == "auto")
+                        self.stats[f"would-{action}:09-small-no-match"] += 1
+                    elif action == "auto":
+                        self.exclude(r, "09-small-no-match", f"long edge {long_edge}px, no bigger match yet")
+                    else:
+                        self.review("small", r, "09-small-no-match", detail, False)
+                    continue
+                kept.append(r["id"])
+                self.stats["kept"] += 1
+                if len(kept) % 200 == 0:
+                    self.m.db.commit()
+        self.m.db.commit()
+
+    def run(self, batch: str | None = None, count: int | None = 1) -> dict:
+        if not (self.p2 and self.p2.enabled):
+            raise Phase2Error("Phase 3 needs phase 2 switched on (Settings > Phase 2).")
+        self.gpu_check()
+        if self.ollama:
+            say(f"Unsure images are asked of Ollama ({self.ollama[1]} at {self.ollama[0]}).")
+        else:
+            say("Ollama isn't set up: unsure images go to review as 'uncertain'.")
+        self.run_id = self.m.start_run("phase3-dry" if self.dry else "phase3", batch)
+        if self.dry:  # a new dry run replaces the last one's list
+            self.m.db.execute("DELETE FROM reviews WHERE dry=1")
+            self.m.db.commit()
+        status, done = "finished", []
+        out_dir = self.cfg.reports_dir / "phase3" / f"phase3{'-dry' if self.dry else ''}-{datetime.now(self.cfg.tz):%Y%m%d-%H%M%S}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        report = out_dir / ("decisions-dry-run.csv" if self.dry else "decisions.csv")
+        rows_out: list = []
+        try:
+            waiting = [batch] if batch else self.waiting_batches()
+            if count is not None:
+                waiting = waiting[:count]
+            if not waiting:
+                say("No batch waiting for phase 3 (phase 2 finishes batches first).")
+            for n, b in enumerate(waiting, 1):
+                say(f"=== Phase 3 batch {n} of {len(waiting)}{' (dry run - nothing moves)' if self.dry else ''} ===")
+                self.batch_run(b, done, rows_out)
+                done.append(b)
+                if self.dry:
+                    self.m.db.execute("INSERT INTO p3_batches (name, dry_at) VALUES (?, ?) ON CONFLICT(name) DO "
+                                      "UPDATE SET dry_at=excluded.dry_at", (b, self.m.now()))
+                else:
+                    self.m.db.execute("INSERT INTO p3_batches (name, status, done_at) VALUES (?, 'done', ?) "
+                                      "ON CONFLICT(name) DO UPDATE SET status='done', done_at=excluded.done_at",
+                                      (b, self.m.now()))
+                self.m.db.commit()
+        except KeyboardInterrupt:
+            status = "interrupted"
+            say("Stopped. Everything decided so far is kept; the next run carries on with the same batch.")
+        finally:
+            self.m.db.commit()
+            with open(report, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["batch", "pipeline_id", "file", "decision", "goes to",
+                            "would be" if self.dry else "done as", "detail"])
+                w.writerows(rows_out)
+            (out_dir / "summary.md").write_text(
+                f"# Phase 3{' - dry run, nothing moved' if self.dry else ''}\n\nStatus: {status}\n\n"
+                f"Batches: {', '.join(done) or 'none'}\n\n| What | Count |\n|---|---:|\n" +
+                "".join(f"| {k} | {v:,} |\n" for k, v in sorted(self.stats.items())), encoding="utf-8")
+            self.m.finish_run(self.run_id, status, dict(self.stats))
+            say(f"Report: {report}")
+        return {"status": status, "batches": done, "stats": dict(self.stats), "report": str(report)}
+
+
+def run_phase3(cfg, dry_run: bool = False, batch: str | None = None, count: int | None = 1) -> dict:
+    p = Phase3(cfg, dry_run)
+    try:
+        return p.run(batch, count)
+    finally:
+        p.close()
+
+
+# -- the Review tab ---------------------------------------------------------------------------------
+def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0) -> dict:
+    from imagepipe.manifest import Manifest
+
+    m = Manifest(cfg.manifest, cfg.tz)
+    try:
+        m.db.executescript(P3_SCHEMA)
+        where = "status='pending'" if which == "pending" else "dry=1" if which == "dry" else "status IN ('accepted','rejected')"
+        total = m.db.execute(f"SELECT COUNT(*) FROM reviews WHERE {where}").fetchone()[0]
+        out = []
+        for rv in m.db.execute(f"SELECT * FROM reviews WHERE {where} ORDER BY kind, id LIMIT ? OFFSET ?",
+                               (limit, offset)):
+            f = m.db.execute("SELECT id, pipeline_id, current_path, width, height, status FROM files WHERE id=?",
+                             (rv["file_id"],)).fetchone()
+            o = m.db.execute("SELECT id, pipeline_id, current_path, width, height, status FROM files WHERE id=?",
+                             (rv["other_id"],)).fetchone() if rv["other_id"] else None
+            out.append({"id": rv["id"], "kind": rv["kind"], "proposal": rv["proposal"], "auto": bool(rv["auto"]),
+                        "dry": bool(rv["dry"]), "status": rv["status"], "batch": rv["batch"],
+                        "detail": json.loads(rv["detail"] or "{}"),
+                        "file": dict(f) if f else None, "other": dict(o) if o else None})
+        return {"total": total, "items": out}
+    finally:
+        m.close()
+
+
+def decide(cfg, review_id: int, action: str) -> dict:
+    """action: accept (do what was proposed) | reject (keep the photo where it is / not a duplicate)."""
+    if action not in ("accept", "reject"):
+        raise ValueError("action must be accept or reject")
+    p = Phase3.__new__(Phase3)
+    Phase2.__init__(p, cfg)
+    p.p3 = cfg.phase3 or Phase3Config()
+    p.dry = False
+    p.batch = None
+    p.m.db.executescript(P3_SCHEMA)
+    try:
+        rv = p.m.db.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
+        if rv is None or rv["status"] != "pending":
+            raise ValueError("That review isn't waiting any more")
+        f = p.row(rv["file_id"])
+        if f is None or f["status"] == "excluded":
+            raise ValueError("The photo has already been moved")
+        msg = "kept where it is"
+        if action == "accept":
+            if rv["kind"] == "classify":
+                d, reason = p.dest_dir(rv["proposal"])
+                p.exclude(f, reason, "accepted on the Review tab", dest_dir=d)
+                msg = f"moved to {rv['proposal']}"
+            elif rv["kind"] in ("duplicate", "crop"):
+                keep = p.row(rv["other_id"])
+                if keep is None or keep["status"] == "excluded":
+                    raise ValueError("The copy that would be kept has been moved meanwhile")
+                det = json.loads(rv["detail"] or "{}")
+                p.apply_duplicate(keep, meta.read_meta(p.tools.r, keep["current_path"]), f,
+                                  meta.read_meta(p.tools.r, f["current_path"]), float(det.get("sim") or 0))
+                msg = f"merged into {keep['pipeline_id']} and moved to 08-size-dup"
+            elif rv["kind"] == "small":
+                p.exclude(f, "09-small-no-match", "accepted on the Review tab")
+                msg = "moved to 09-small-no-match"
+        p.m.db.execute("UPDATE reviews SET status=?, decided_at=? WHERE id=?",
+                       ("accepted" if action == "accept" else "rejected", p.m.now(), review_id))
+        if not p.m.db.execute("SELECT 1 FROM reviews WHERE file_id=? AND status='pending'", (f["id"],)).fetchone():
+            p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='review'", (f["id"],))
+        p.m.db.commit()
+        return {"ok": True, "message": msg}
+    finally:
+        p.close()
+
+
+def status_text(cfg) -> str:
+    from imagepipe.manifest import Manifest
+
+    m = Manifest(cfg.manifest, cfg.tz)
+    try:
+        m.db.executescript(P3_SCHEMA)
+        done = m.db.execute("SELECT COUNT(*) FROM p3_batches WHERE status='done'").fetchone()[0]
+        ready = m.db.execute("SELECT COUNT(*) FROM batches WHERE status='processed'").fetchone()[0]
+        pend = m.db.execute("SELECT kind, COUNT(*) FROM reviews WHERE status='pending' GROUP BY kind").fetchall()
+        return (f"Phase 3: {done:,} of {ready:,} phase 2 batches done\n"
+                "Waiting for review: " + (", ".join(f"{n:,} {k}" for k, n in pend) or "none"))
+    finally:
+        m.close()

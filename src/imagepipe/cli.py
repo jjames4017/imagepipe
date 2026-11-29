@@ -396,6 +396,47 @@ def cmd_phase2_status(cfg, args) -> int:
     return 0
 
 
+def cmd_phase3_run(cfg, args) -> int:
+    from imagepipe.phase2.run import Phase2Error
+    from imagepipe.phase3.features import MLError
+    from imagepipe.phase3.run import run_phase3
+
+    if cfg.triage is not None:
+        _triage_cfg(cfg)
+    count = None if args.all else (args.count or 1)
+    if count is not None and count < 1:
+        print("ERROR: --count must be 1 or more", file=sys.stderr)
+        return 2
+    name = "ImagePipe phase 3 (dry run)" if args.dry_run else "ImagePipe phase 3"
+    after = " - nothing moved" if args.dry_run else ""
+    try:
+        res = run_phase3(cfg, dry_run=args.dry_run, batch=args.batch, count=None if args.batch else count)
+    except (Phase2Error, MLError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        notify.send(cfg.notify, "error", f"{name} couldn't start", str(exc), "failure")
+        return 2
+    except Exception as exc:
+        log.exception("Phase 3 failed")
+        notify.send(cfg.notify, "error", f"{name} failed", repr(exc), "failure")
+        raise
+    body = f"{len(res['batches'])} batch(es)" + (f" ({res['batches'][0]} to {res['batches'][-1]})" if res["batches"]
+                                                 else "") + ": " + \
+        (", ".join(f"{v:,} {k}" for k, v in sorted(res["stats"].items())) or "nothing to do")
+    print(("Dry run - nothing moved: " if args.dry_run else "") + body)
+    if res["status"] == "finished":
+        notify.send(cfg.notify, "finished", f"{name} finished{after}", body, "success")
+        return 0
+    notify.send(cfg.notify, "error", f"{name} interrupted{after}", body, "warning")
+    return 130
+
+
+def cmd_phase3_status(cfg, args) -> int:
+    from imagepipe.phase3.run import status_text
+
+    print(status_text(cfg))
+    return 0
+
+
 def cmd_phase2_ready(cfg, args) -> int:
     from imagepipe.phase2.checks import ready_check
 
@@ -571,6 +612,18 @@ def build_parser() -> argparse.ArgumentParser:
     prc = p2sub.add_parser("ready-check", help="what each processed photo still needs before the library")
     prc.add_argument("--batch", help="one batch (default: all)")
     prc.set_defaults(func=cmd_phase2_ready)
+
+    p3 = sub.add_parser("phase3", help="stage 5 (classify), stage 6 (similar duplicates), RAW working copies")
+    p3sub = p3.add_subparsers(dest="phase3_cmd", required=True)
+    p3r = p3sub.add_parser("run", help="take phase 2's finished batches through phase 3")
+    p3r.add_argument("--dry-run", action="store_true", help="decide and report only (Review tab); move nothing")
+    p3r.add_argument("--batch", help="this batch only")
+    many = p3r.add_mutually_exclusive_group()
+    many.add_argument("--count", type=int, help="this many batches (default 1)")
+    many.add_argument("--all", action="store_true", help="every batch waiting")
+    p3r.set_defaults(func=cmd_phase3_run)
+    p3s = p3sub.add_parser("status", help="batches done, reviews waiting")
+    p3s.set_defaults(func=cmd_phase3_status)
 
     lay = sub.add_parser("layered", help="layered TIFFs and Photoshop files: review list, working copies")
     lsub = lay.add_subparsers(dest="layered_command", required=True)

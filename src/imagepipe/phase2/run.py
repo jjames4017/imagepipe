@@ -353,13 +353,17 @@ class Phase2:
         self.m.db.commit()
 
     # -- excluding ------------------------------------------------------------------------
-    def exclude(self, r, reason: str, detail: str, keeper_id: str | None = None) -> None:
+    def exclude(self, r, reason: str, detail: str, keeper_id: str | None = None, dest_dir: Path | None = None,
+                similarity: float | None = None) -> None:
         src = Path(r["current_path"])
         pid = r["pipeline_id"] or ids.new_id()
-        dest_dir = self.excluded / reason
+        dest_dir = dest_dir or self.excluded / reason
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = free_name(dest_dir / f"{pid}_{strip_id(src.name)}")
         transfer(str(src), dest, None, self.tc.verify)
+        side = meta.sidecar_for(src)  # a RAW's .xmp sidecar goes with it
+        if side.is_file():
+            transfer(str(side), meta.sidecar_for(dest), None, self.tc.verify)
         self.update(r["id"], status="excluded", excluded_reason=f"{reason}: {detail}", current_path=to_db(str(dest)),
                     keeper_pipeline_id=keeper_id, pipeline_id=pid)
         self.m.event(self.run_id, r["id"], STAGE, f"excluded-{reason}", detail)
@@ -372,7 +376,8 @@ class Phase2:
                 w.writeheader()
             w.writerow({"pipeline_id": pid, "original_path": self.original_path(r["id"]) or r["current_path"],
                         "excluded_path": str(dest), "reason": f"{reason} ({detail})",
-                        "keeper_pipeline_id": keeper_id or "", "similarity": "", "width": r["width"] or "",
+                        "keeper_pipeline_id": keeper_id or "",
+                        "similarity": f"{similarity:.1f}" if similarity is not None else "", "width": r["width"] or "",
                         "height": r["height"] or "", "size": r["size"] or "", "timestamp": self.m.now()})
 
     # -- 4. stage 2a: ID check + fingerprint ------------------------------------------------

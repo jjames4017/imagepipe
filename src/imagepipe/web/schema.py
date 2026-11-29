@@ -147,6 +147,14 @@ TOOLS = [
      "fields": [{"key": "url", "type": "str", "label": "Address", "placeholder": "https://<host>:3011"},
                 {"key": "username", "type": "str", "label": "Username"},
                 {"key": "password", "type": "secret", "label": "Password"}]},
+    {"key": "ml", "type": "group", "label": "imagepipe-ml (phase 3 GPU helper)", "test": True,
+     "help": "SigLIP 2 image fingerprints and classification. Test shows the model, the GPU and its free memory",
+     "fields": [{"key": "url", "type": "str", "label": "Address", "placeholder": "http://<host>:8030"}]},
+    {"key": "ollama", "type": "group", "label": "Ollama (vision model)", "test": True,
+     "help": "Decides the photos the image model is unsure about. Can be on any server. Test checks the model "
+             "is pulled there",
+     "fields": [{"key": "url", "type": "str", "label": "Address", "placeholder": "http://<host>:11434"},
+                {"key": "model", "type": "str", "label": "Model", "placeholder": "e.g. qwen2.5vl:7b"}]},
 ]
 
 PHASE2 = [
@@ -168,6 +176,25 @@ PHASE2 = [
      "help": "Folders inside the library, used when photos move there (a later stage). Tokens: {year} {month} {day}; "
              "photos with no date go to 'undated'. Set it before the first photos reach the library: changing it "
              "later only affects photos moved after the change"},
+]
+
+PHASE3 = [
+    {"key": "auto_similarity", "type": "int", "label": "Duplicates: automatic at or above (%)", "default": 97,
+     "help": "Both checks (image model and perceptual hash) must reach this for a duplicate to be moved without asking"},
+    {"key": "review_similarity", "type": "int", "label": "Duplicates: review from (%)", "default": 90,
+     "help": "From here up to the automatic level, a possible duplicate goes to the Review tab; below it, photos are "
+             "different. Crops always go to review"},
+    {"key": "classify_auto", "type": "int", "label": "Not a photo: automatic at or above (% sure)", "default": 90,
+     "help": "A screenshot/meme/document call this sure is applied without asking (never for photos with your work)"},
+    {"key": "classify_review", "type": "int", "label": "Not a photo: unsure below (% sure)", "default": 60,
+     "help": "Below this the image model is unsure: Ollama is asked (if set up), else it goes to review as uncertain"},
+    {"key": "ocr_words", "type": "int", "label": "Words that make a document", "default": 20,
+     "help": "Words read on an image (OCR) that support a 'document' call"},
+    {"key": "min_free_gpu_mb", "type": "int", "label": "Free GPU memory needed (MB)", "default": 3000,
+     "help": "Phase 3 won't start with less free memory on imagepipe-ml's GPU"},
+    {"key": "use_ollama", "type": "bool", "label": "Ask Ollama about unsure images", "default": True},
+    {"key": "ml_batch", "type": "int", "label": "Images per call to imagepipe-ml", "default": 32},
+    {"key": "workers", "type": "int", "label": "Threads preparing images", "default": 6},
 ]
 
 PPEXPORT = [
@@ -199,6 +226,8 @@ SCHEMA = [
      "help": "Where each outside tool is. Saved in imagepipe.yml (passwords and keys too). Test checks a tool "
              "from this container, using what is typed in the form, saved or not."},
     {"section": "triage", "label": "Triage", "optional": True, "fields": TRIAGE},
+    {"section": "phase3", "label": "Phase 3", "optional": True, "fields": PHASE3,
+     "help": "Classify, similar duplicates and RAW working copies. Uses imagepipe-ml and Ollama (External tools)."},
     {"section": "photoprism_export", "label": "PhotoPrism export", "optional": True, "fields": PPEXPORT,
      "help": "Copies PhotoPrism's originals into <filestack>/imagepipe/intake/photoprism with your PhotoPrism work "
              "written into the copies; anything else goes to <filestack>/triage/intake/photoprism."},

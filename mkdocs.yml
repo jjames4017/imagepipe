@@ -32,6 +32,7 @@ nav:
       - Layered TIFF / PSD: stages/layered.md
       - PhotoPrism export: stages/ppexport.md
       - Phase 2 (stages 1, 2, 4): stages/phase2.md
+      - Phase 3 (stages 5, 6, RAW): stages/phase3.md
   - Web UI: web-ui.md
   - Notifications: notifications.md
   - Development: development.md

@@ -243,7 +243,7 @@ def test_settings_filestack_and_categories(web):
 def test_tools_settings_and_test_button(web):
     base, cfg, vault, app = web
     tools = next(s for s in get(base, "/api/schema") if s["section"] == "tools")
-    assert {f["key"] for f in tools["fields"]} == {"scansplitter", "photoprism", "immich", "a_eye", "digikam"}
+    assert {f["key"] for f in tools["fields"]} == {"scansplitter", "photoprism", "immich", "a_eye", "digikam", "ml", "ollama"}
     data = get(base, "/api/config")["data"]
     data["tools"] = {"scansplitter": {"url": "http://127.0.0.1:9"}, "photoprism": {"url": "", "username": "",
                                                                                     "password": ""}}
@@ -331,3 +331,23 @@ def test_finished_progress_bar_logged_in_order(tmp_path):
     jr._line(job, "[Stage 1 b2] | 0/1 files (  0.0%)")
     assert job["lines"] == ["[Stage 2 write ID b1] | 2/2 files (100.0%)", "=== Batch 2 of 2 ==="]   # in order, once
     assert list(job["progress"]) == ["Stage 1 b2"]
+
+
+def test_pump_keeps_the_final_mark(tmp_path):
+    """#88: the reader must not strip the finished-bar mark (\\x1e counts as whitespace in Python)."""
+    import subprocess
+    import sys
+
+    from imagepipe.web.server import JobRunner
+
+    jr = JobRunner.__new__(JobRunner)
+    jr.lock = threading.Lock()
+    jr.history = __import__("collections").deque(maxlen=5)
+    jr.log_dir_fn = lambda: tmp_path
+    code = ("import sys; sys.stdout.write('[A] | 1/1 files (100.0%)\\x1e\\n=== Batch 2 ===\\n[B] | 0/1 files\\n'); "
+            "sys.stdout.flush()")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    job = {"id": "t", "label": "t", "argv": [], "status": "running", "started": "", "finished": None,
+           "returncode": None, "lines": [], "progress": {}}
+    jr._pump(proc, job)
+    assert job["lines"][:2] == ["[A] | 1/1 files (100.0%)", "=== Batch 2 ==="]
