@@ -364,7 +364,9 @@ def smartname(place: str | None, title: str | None, folders: list[str], stem: st
     if title:
         pieces.append((title, "metadata"))
     else:
-        found = [f for f in (meaningful_folder(x, used_date) for x in folders) if f]
+        # #49: folder names lose every date (export/batch dates like "inbox - 20-2-2022"); only the file
+        # name keeps a date that differs from the one used ("Thelma Reynolds 1984")
+        found = [f for f in (meaningful_folder(x) for x in folders) if f]
         if found:
             pieces.append(("-".join(found[-2:]), "folder"))
         desc = descriptive_filename(stem, keep_dates, used_date)

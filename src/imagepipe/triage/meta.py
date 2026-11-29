@@ -157,13 +157,12 @@ def _image_meta(path: str) -> dict:
 
 
 def eml_meta(path: str, tz_name: str | None = None) -> dict:
-    """Sent date from an email's Date: header (#45), in the configured time zone.
+    """Sent date from an email's Date: header (#45), in the sender's own local time (#50).
 
     Only the headers are read (at most the first 256 KB).
     """
     from email.parser import BytesHeaderParser
     from email.utils import parsedate_to_datetime
-    from zoneinfo import ZoneInfo
 
     with open(path, "rb") as fh:
         head = fh.read(256 * 1024)
@@ -178,8 +177,8 @@ def eml_meta(path: str, tz_name: str | None = None) -> dict:
         return {}
     if dt is None or not (1971 <= dt.year <= 2100):
         return {}
-    if dt.tzinfo is not None and tz_name:
-        dt = dt.astimezone(ZoneInfo(tz_name))
+    # #50: the time as written in the Date: header - the sender's own local time, as the sender saw it and as
+    # Thunderbird names its exports - not converted to this time zone
     return {"meta_date": dt.strftime("%Y-%m-%d %H:%M:%S"), "meta_date_src": "email"}
 
 

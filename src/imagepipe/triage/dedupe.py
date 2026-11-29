@@ -123,21 +123,21 @@ class Deduper:
 
     # -- finding ----------------------------------------------------------------------------
     def groups(self) -> list[list]:
-        say("Looking for identical files in the triage database...")
-        rows = self.t.db.execute(
+        with Progress("Looking for identical files in the triage database", total=1, unit="steps"):
+            rows = self.t.db.execute(
             "SELECT * FROM files WHERE status=? AND sha256 IS NOT NULL AND size > 0 AND companion_of IS NULL "
             "AND sha256 IN (SELECT sha256 FROM files WHERE status=? AND sha256 IS NOT NULL AND size > 0 "
             "AND companion_of IS NULL GROUP BY sha256 HAVING COUNT(*) > 1) ORDER BY sha256, id",
-            (tdb.DONE, tdb.DONE)).fetchall()
-        done = {r["file_id"] for r in self.t.db.execute("SELECT file_id FROM duplicates")}
+                (tdb.DONE, tdb.DONE)).fetchall()
+            done = {r["file_id"] for r in self.t.db.execute("SELECT file_id FROM duplicates")}
         by_sha = defaultdict(list)
         with Progress("Check copies are there", total=len(rows), unit="files") as prog:
             for r in rows:
+                prog.update()  # every row counts, skipped ones too (the bar used to stop short)
                 if r["bucket"] in self.skip:
                     continue
                 if r["id"] not in done and r["dest_path"] and os.path.lexists(r["dest_path"]):
                     by_sha[r["sha256"]].append(r)
-                prog.update()
         return [g for g in by_sha.values() if len(g) > 1]
 
     def processed(self, row) -> int:

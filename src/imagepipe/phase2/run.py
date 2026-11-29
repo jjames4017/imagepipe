@@ -172,6 +172,12 @@ class Phase2:
         return out
 
     def find(self) -> None:
+        with Progress("Looking for photos", unit="files") as look:  # shows straight away, while folders are walked
+            todo, where = self._walk(look)
+        say(f"Photos to read in {', '.join(where) or 'nothing (no folders yet)'}: {len(todo):,}")
+        self._read_found(todo)
+
+    def _walk(self, look) -> tuple[list, list]:
         todo = []
         where = []
         for cat, source, root in self.roots():
@@ -190,6 +196,7 @@ class Phase2:
                     if source == PP_SOURCE and live_clip(p):
                         continue
                     rel = to_db(str(p.relative_to(root)))
+                    look.update(extra=f"{source}/{rel}")
                     seen.add(rel)
                     st = p.stat()
                     old = known.get(rel)
@@ -203,7 +210,9 @@ class Phase2:
                 if r["status"] == "waiting" and rel not in seen:
                     self.update(r["id"], status="missing")
         self.m.db.commit()
-        say(f"Photos to read in {', '.join(where) or 'nothing (no folders yet)'}: {len(todo):,}")
+        return todo, where
+
+    def _read_found(self, todo: list) -> None:
         if not todo:
             return
         with Progress("Find photos", total=len(todo), total_bytes=sum(t[5].st_size for t in todo)) as prog:
@@ -473,6 +482,7 @@ class Phase2:
                     "AND status NOT IN ('excluded', 'missing', 'waiting', 'error', 'held') ORDER BY id LIMIT 1",
                     (sha, sha, batch)).fetchone()
                 if earlier is None and len(group) == 1:
+                    prog.update()  # checked: no copy
                     continue
                 if earlier is not None:
                     keeper, losers = earlier, group
@@ -490,7 +500,7 @@ class Phase2:
                     except (MoveError, OSError) as exc:
                         self.m.event(self.run_id, lose["id"], STAGE, "exclude-failed", str(exc))
                         self.stats["errors"] += 1
-                    prog.update()
+                prog.update(len(group))
                 self.m.db.commit()
             # pixel-identical, different bytes
             left = self.m.db.execute("SELECT * FROM files WHERE batch=? AND status='processing' AND "
@@ -689,9 +699,13 @@ class Phase2:
 
     # -- 7. checks ------------------------------------------------------------------------
     def burst_check(self, batch: str) -> None:
-        rows = self.m.db.execute("SELECT id, camera_model, date_taken FROM files WHERE batch=? AND "
-                                 "status IN ('processed', 'pending-conflict') AND date_taken IS NOT NULL "
-                                 "ORDER BY camera_model, date_taken, id", (batch,)).fetchall()
+        # only photos with a camera model and a real time count: scans and downloads usually have no camera, and
+        # a time of exactly 00:00:00 is almost always a guessed date (e.g. from the file name), not a shot time
+        rows = [r for r in self.m.db.execute(
+            "SELECT id, camera_model, date_taken FROM files WHERE batch=? AND "
+            "status IN ('processed', 'pending-conflict') AND date_taken IS NOT NULL "
+            "AND COALESCE(TRIM(camera_model), '') != '' ORDER BY camera_model, date_taken, id", (batch,)).fetchall()
+            if not str(r["date_taken"])[11:19] == "00:00:00"]
         run: list = []
 
         def flush():
@@ -785,6 +799,53 @@ def run_phase2(cfg, batch: str | None = None, find_only: bool = False) -> dict:
         return p.run(batch, find_only)
     finally:
         p.close()
+
+
+def run_batches(cfg, count: int | None) -> dict:
+    """Run batches one after another: `count` of them, or all waiting (None). Stops when none is left,
+    when a batch doesn't finish (it would be picked again), or on Stop."""
+    totals: dict[str, int] = {}
+    done: list[str] = []
+    m = Manifest(cfg.manifest, cfg.tz)
+    try:
+        waiting = m.db.execute("SELECT COUNT(*) FROM batches WHERE status IN ('planned', 'processing')").fetchone()[0]
+    finally:
+        m.close()
+    target = waiting if count is None else count
+    status, last = "finished", None
+    n = 0
+    try:
+        while count is None or n < count:
+            n += 1
+            say(f"=== Batch {n} of {target if count is not None else f'{target} waiting'} ===")
+            res = run_phase2(cfg)
+            for k, v in res["stats"].items():
+                totals[k] = totals.get(k, 0) + v
+            if res["status"] != "finished":
+                status = res["status"]
+                break
+            if res["batch"] is None:
+                break
+            if res["batch"] == last:
+                say(f"Batch {last} didn't finish twice in a row - stopping here (see its report).")
+                status = "stopped"
+                break
+            last = res["batch"]
+            m = Manifest(cfg.manifest, cfg.tz)
+            try:
+                st = m.db.execute("SELECT status FROM batches WHERE name=?", (last,)).fetchone()
+            finally:
+                m.close()
+            if st and st[0] != "processed":
+                say(f"Batch {last} didn't finish (see its report) - stopping here.")
+                status = "stopped"
+                break
+            done.append(last)
+    except KeyboardInterrupt:
+        status = "interrupted"
+        say("Stopped between batches. Everything done so far is kept.")
+    say(f"Batches processed: {len(done)}" + (f" ({done[0]} to {done[-1]})" if done else ""))
+    return {"status": status, "batches": done, "stats": totals}
 
 
 def status_text(cfg) -> str:

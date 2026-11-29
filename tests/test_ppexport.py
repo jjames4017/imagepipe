@@ -170,6 +170,8 @@ def test_export(tmp_path, monkeypatch):
         dry = run_export(cfg, dry_run=True)
         assert dry["stats"]["would-write"] == 2 and not (stack / "imagepipe" / "intake").exists()
         assert dry["stats"]["left-out"] == 3          # a.jpg.xmp (listed), loose.jpg.xmp, a.jpg.yml
+        assert dry["stats"]["sample-tested"] == 4 and "sample-failed" not in dry["stats"]   # writes really tested
+        assert not list((stack / "imagepipe").glob(".ppexport-sample-*"))                   # temporary copies gone
         res = run_export(cfg)
         assert res["status"] == "finished"
         assert {p: p.read_bytes() for p in orig.rglob("*") if p.is_file()} == before   # originals untouched
@@ -227,5 +229,21 @@ def test_damaged_original(tmp_path, monkeypatch):
         assert res["stats"].get("damaged-original") == 1 and not res["stats"].get("errors")
         copy = stack / "imagepipe" / "intake" / "photoprism" / "batch_01" / "trip" / "b.jpg"
         assert as_list(read(copy)["XMP-dc:Subject"]) == ["Review"]
+    finally:
+        fake.close()
+
+
+@needs_exiftool
+def test_dry_run_sample_finds_write_failures(tmp_path, monkeypatch):
+    cfg, stack, orig, fake = setup(tmp_path, monkeypatch)
+    try:
+        a = orig / "batch_01" / "trip" / "a.jpg"
+        a.write_bytes(b"not really a jpeg")                       # writing tags into this will fail
+        fake.photos["pa"]["Files"][0]["Hash"] = sha1(a)
+        dry = run_export(cfg, dry_run=True)
+        assert dry["stats"]["sample-failed"] == 1
+        rep = Path(dry["report"]).with_name("sample.csv").read_text()
+        assert "FAILED" in rep and "batch_01/trip/a.jpg" in rep
+        assert not (stack / "imagepipe" / "intake").exists()
     finally:
         fake.close()

@@ -258,3 +258,32 @@ def test_file_name_template(tmp_path, monkeypatch):
     assert len(dated) == 1 and dated[0].endswith("_2019-03-04_050607_IMG-7.jpg")
     other = [n for n in names_ if n not in dated][0]
     assert other.endswith("_undated-thing.jpg") and other.split("_")[0] in pids   # no date: those tokens drop out
+
+
+@needs_exiftool
+def test_no_false_bursts_for_scans(tmp_path, monkeypatch):
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    images = stack / "sorted" / "images" / "s"
+    images.mkdir(parents=True)
+    for i in range(4):  # guessed dates: all 1933-01-01 00:00:00, with a camera
+        (images / f"scan{i}.jpg").write_bytes(jpeg(color=(40 * i, 9, 9), date="1933:01:01 00:00:00"))
+    for i in range(3):  # no camera model
+        (images / f"dl{i}.jpg").write_bytes(jpeg(color=(9, 40 * i, 9), date=f"1933:01:01 10:00:0{i}", model=""))
+    res = run_phase2(cfg)
+    assert "flag:burst" not in res["stats"]                                   # #84
+
+
+@needs_exiftool
+def test_run_batches_count_and_all(tmp_path, monkeypatch):
+    from imagepipe.phase2.run import run_batches
+
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    images = stack / "sorted" / "images" / "s"
+    images.mkdir(parents=True)
+    for i, month in enumerate(("01", "02", "03", "04")):
+        (images / f"m{month}.jpg").write_bytes(jpeg(color=(30 * i, 1, 1), date=f"2010:{month}:05 10:00:00"))
+    two = run_batches(cfg, 2)
+    assert two["status"] == "finished" and two["batches"] == ["2010-01", "2010-02"]       # #85
+    rest = run_batches(cfg, None)
+    assert rest["status"] == "finished" and rest["batches"] == ["2010-03", "2010-04"]
+    assert run_batches(cfg, None)["batches"] == []

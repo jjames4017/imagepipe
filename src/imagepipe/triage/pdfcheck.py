@@ -364,18 +364,21 @@ class PdfChecker:
                                       "AND ss_scans IS NOT NULL ORDER BY id", (pid,)).fetchall()
             if not rows:
                 raise RuntimeError(f"No PDFs recorded in ScanSplitter project {pid}")
-            live = self.live_scans(pid, fresh=True)
+            with Progress("Reading the project from ScanSplitter", total=1, unit="steps"):  # shows straight away
+                live = self.live_scans(pid, fresh=True)
             todo = []
-            for row in rows:
-                for s in json.loads(row["ss_scans"] or "[]"):
-                    if not s.get("exported") or not s.get("files"):
-                        continue
-                    scan = live.get(s["sid"])
-                    if scan is None or scan.get("status") not in ("approved", "auto_approved"):
-                        continue
-                    approved, exported = parse_time(scan.get("reviewed_at")), self.exported_at(row, s)
-                    if approved and (exported is None or approved > exported):
-                        todo.append((row, s, approved, exported, scan))
+            with Progress("Comparing approved pages with what was exported", total=len(rows), unit="PDFs") as rd:
+                for row in rows:
+                    rd.update(extra=Path(row["path"]).name)
+                    for s in json.loads(row["ss_scans"] or "[]"):
+                        if not s.get("exported") or not s.get("files"):
+                            continue
+                        scan = live.get(s["sid"])
+                        if scan is None or scan.get("status") not in ("approved", "auto_approved"):
+                            continue
+                        approved, exported = parse_time(scan.get("reviewed_at")), self.exported_at(row, s)
+                        if approved and (exported is None or approved > exported):
+                            todo.append((row, s, approved, exported, scan))
             say(f"Pages approved again since they were exported: {len(todo):,}")
             with open(report, "w", newline="", encoding="utf-8") as fh, \
                     Progress("Reprocess" + (" (dry run)" if dry_run else ""), total=len(todo), unit="pages") as prog:
@@ -611,7 +614,8 @@ class PdfChecker:
         try:
             self.follow_up()
             self.move_left_behind()
-            todo = self.todo()
+            with Progress("Looking for PDFs to check", total=1, unit="steps"):  # shows while the folder is walked
+                todo = self.todo()
             say(f"PDFs to check in {self.tc.bucket_dir('documents')}: {len(todo):,}")
             if limit is not None and len(todo) > limit:
                 todo = todo[:limit]

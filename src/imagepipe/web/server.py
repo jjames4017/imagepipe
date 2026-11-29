@@ -52,7 +52,7 @@ JOBS = {
     "ppexport-dry": "PhotoPrism export (dry run)",
     "ppexport": "PhotoPrism export (copies files)",
     "phase2-find": "Phase 2: find photos and make batches",
-    "phase2-run": "Phase 2: run one batch (stages 1, 2, 4)",
+    "phase2-run": "Phase 2: run batches (stages 1, 2, 4)",
     "phase2-ready-check": "Phase 2: ready check",
 }
 
@@ -106,6 +106,14 @@ def build_argv(job: str, opts: dict) -> list[str]:
             raise ValueError("Limit must be a whole number above 0")
         return ["photoprism-export"] + (["--dry-run"] if job == "ppexport-dry" else []) + \
             (["--limit", limit] if limit else [])
+    if job == "phase2-run":
+        count = str(opts.get("count") or "").strip().lower()
+        if count == "all":
+            return ["phase2", "run", "--all"]
+        if count and count != "1":
+            if not (count.isdigit() and int(count) > 0):
+                raise ValueError("Number of batches must be a whole number above 0, or 'all'")
+            return ["phase2", "run", "--count", count]
     batch = str(opts.get("batch") or "").strip()
     if batch and not all(c.isalnum() or c == "-" for c in batch):
         raise ValueError("A batch name has only letters, digits and hyphens, e.g. 2015-06 or undated-001")
@@ -142,6 +150,10 @@ class JobRunner:
             if job is None:
                 return {"job": None, "history": list(self.history)}
             lines = job["lines"][since:] if since <= len(job["lines"]) else []
+            if STARTING in job["progress"]:
+                secs = int(time.monotonic() - job["t0"])
+                job["progress"][STARTING] = (f"[{STARTING}] | {job['label']} | elapsed {secs // 3600:02d}:"
+                                             f"{secs % 3600 // 60:02d}:{secs % 60:02d} | waiting for the first progress")
             return {
                 "job": {k: job[k] for k in ("id", "kind", "label", "argv", "status", "started", "finished",
                                             "returncode")}
@@ -166,7 +178,9 @@ class JobRunner:
             self.job = {"id": job_id, "kind": kind, "label": JOBS.get(kind, kind), "argv": argv,
                         "status": "running", "started": datetime.now().isoformat(timespec="seconds"),
                         "finished": None, "returncode": None, "lines": [],
-                        "progress": collections.OrderedDict()}
+                        "progress": collections.OrderedDict(), "t0": time.monotonic()}
+            # something to show the moment the button is clicked, until the job's own progress starts
+            self.job["progress"][STARTING] = ""
         threading.Thread(target=self._pump, args=(self.proc, self.job), daemon=True).start()
         return {"id": job_id}
 
@@ -220,6 +234,7 @@ class JobRunner:
         rc = proc.wait()
         with self.lock:
             # the last value of each progress bar goes into the log
+            job["progress"].pop(STARTING, None)
             job["lines"].extend(job["progress"].values())
             job["returncode"] = rc
             job["status"] = {0: "finished", 130: "interrupted"}.get(rc, "failed")
@@ -242,6 +257,7 @@ class JobRunner:
             if line.startswith("[") and "]" in line:
                 label = line[1:line.index("]")]
                 prog = job["progress"]
+                prog.pop(STARTING, None)
                 if label not in prog and prog:
                     # a new progress bar: the earlier ones are finished - keep their last line in the log
                     job["lines"].extend(prog.values())
@@ -251,6 +267,9 @@ class JobRunner:
                 job["lines"].append(line)
                 if len(job["lines"]) > 5000:
                     del job["lines"][:1000]
+
+
+STARTING = "Starting"
 
 
 class App:

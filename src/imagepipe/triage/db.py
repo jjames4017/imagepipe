@@ -124,6 +124,8 @@ CREATE TABLE IF NOT EXISTS actions (
     detail        TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_actions_file ON actions (file_id);
+CREATE INDEX IF NOT EXISTS idx_actions_to ON actions (action, to_path);
+CREATE INDEX IF NOT EXISTS idx_actions_from ON actions (action, from_path);
 
 -- Triage: check PDFs (#58). One row per PDF found in sorted/documents.
 CREATE TABLE IF NOT EXISTS pdf_checks (
