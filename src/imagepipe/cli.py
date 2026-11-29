@@ -446,6 +446,14 @@ def cmd_phase2_ready(cfg, args) -> int:
     return 0
 
 
+def cmd_phase2_recheck(cfg, args) -> int:
+    from imagepipe.phase2.run import recheck_pixel_dups
+
+    res = recheck_pixel_dups(cfg, dry_run=args.dry_run)
+    print(", ".join(f"{v:,} {k}" for k, v in sorted(res["stats"].items())) or "nothing to do")
+    return 0
+
+
 def cmd_layered_find(cfg, args) -> int:
     from imagepipe import layered
 
@@ -612,6 +620,11 @@ def build_parser() -> argparse.ArgumentParser:
     prc = p2sub.add_parser("ready-check", help="what each processed photo still needs before the library")
     prc.add_argument("--batch", help="one batch (default: all)")
     prc.set_defaults(func=cmd_phase2_ready)
+    prp = p2sub.add_parser("recheck-pixel-dups",
+                           help="re-check pixel duplicates of animated/multi-page files on every frame (#91); "
+                                "copies that differ go back to where they came from")
+    prp.add_argument("--dry-run", action="store_true", help="list what would move back; move nothing")
+    prp.set_defaults(func=cmd_phase2_recheck)
 
     p3 = sub.add_parser("phase3", help="stage 5 (classify), stage 6 (similar duplicates), RAW working copies")
     p3sub = p3.add_subparsers(dest="phase3_cmd", required=True)

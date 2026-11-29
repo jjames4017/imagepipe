@@ -54,6 +54,7 @@ from imagepipe.triage.apply import MoveError, free_name, transfer
 
 log = logging.getLogger("imagepipe")
 STAGE = "phase2"
+MULTI_FRAME_EXT = {"gif", "png", "apng", "webp", "tif", "tiff"}  # can hold more than one frame (#91)
 FORMAT_RANK = {"tif": 4, "tiff": 4, "png": 4, "heic": 3, "heif": 3, "avif": 3, "jpg": 2, "jpeg": 2}
 EXCLUDED_COLUMNS = ("pipeline_id", "original_path", "excluded_path", "reason", "keeper_pipeline_id", "similarity",
                     "width", "height", "size", "timestamp")
@@ -101,6 +102,10 @@ class Phase2:
         self.processing = self.tc.imagepipe_dir / "processing"
         self.excluded = self.tc.sorted_dir / "excluded"
         self.excluded_csv = cfg.reports_dir / "excluded.csv"
+        have = {r[1] for r in self.m.db.execute("PRAGMA table_info(files)")}
+        if "derived_from" not in have:  # a working copy (RAW -> JPEG, BMP -> PNG) points at its original
+            self.m.db.execute("ALTER TABLE files ADD COLUMN derived_from INTEGER")
+            self.m.db.commit()
 
     def close(self):
         self.tools.close()
@@ -645,10 +650,20 @@ class Phase2:
                 prog.update(1, r["size"] or 0)
                 self.m.db.commit()
 
-    def _write_id(self, r) -> None:
+    def _has_conflict(self, file_id: int, field: str) -> bool:
+        return self.m.db.execute("SELECT 1 FROM conflicts WHERE file_id=? AND field=?", (file_id, field)).fetchone() \
+            is not None
+
+    def in_sidecar(self, file_id: int, path) -> bool:
+        """The ID lives in <name>.xmp beside the file: always for RAW, and for photos set to use a sidecar."""
+        return meta.is_raw(path) or self.m.db.execute(
+            "SELECT 1 FROM flags WHERE file_id=? AND flag='id-in-sidecar'", (file_id,)).fetchone() is not None
+
+    def _write_id(self, r, sidecar: bool = False) -> tuple[bool, str]:
         path = Path(r["current_path"])
         pid = r["pipeline_id"]
-        raw = meta.is_raw(path)
+        sidecar = sidecar or self.in_sidecar(r["id"], path)
+        raw = meta.is_raw(path) or sidecar
         md = meta.read_meta(self.tools.r, path)
         tags: dict = {"XMP-dc:Identifier": pid}
         first_name = self.first_name(r)
@@ -667,7 +682,7 @@ class Phase2:
                 else:
                     fcand = {"key": "exif", "source": "the photo (EXIF)", "date": md["date"], "offset": md.get("offset"),
                              "file_id": r["id"]}
-                    if not cf.dates_agree(fcand, tcand):
+                    if not cf.dates_agree(fcand, tcand) and not self._has_conflict(r["id"], "date"):
                         sig, rec = cf.date_conflict([fcand, tcand])
                         cf.add(self.m, r["id"], "date", sig, [fcand, tcand], rec)
                         self.stats["conflicts:date"] += 1
@@ -676,7 +691,7 @@ class Phase2:
                 if not md.get("gps"):
                     tags.update(meta.gps_tags(tgps[0], tgps[1], raw))
                     updates.update(gps_lat=tgps[0], gps_lon=tgps[1])
-                elif not cf.gps_agree(tuple(md["gps"]), tuple(tgps)):
+                elif not cf.gps_agree(tuple(md["gps"]), tuple(tgps)) and not self._has_conflict(r["id"], "gps"):
                     cands = [{"key": "gps-photo", "source": "the photo", "lat": md["gps"][0], "lon": md["gps"][1],
                               "file_id": r["id"]},
                              {"key": "takeout", "source": "Google Takeout .json", "lat": tgps[0], "lon": tgps[1],
@@ -685,12 +700,15 @@ class Phase2:
                                                {r["id"]})
                     cf.add(self.m, r["id"], "gps", sig, cands, rec)
                     self.stats["conflicts:gps"] += 1
-        ok, msg = meta.safe_write(self.tools, path, tags, ident=pid)
+        ok, msg = meta.safe_write(self.tools, path, tags, ident=pid, sidecar=sidecar)
         if not ok:
             self.update(r["id"], status="error", **updates)
             self.m.event(self.run_id, r["id"], STAGE, "write-failed", msg)
             self.stats["write-failed"] += 1
-            return
+            cf.add_write(self.m, r["id"], str(path), extension(path.name), msg)  # on the Conflicts tab
+            return False, msg
+        if sidecar and not meta.is_raw(path):
+            self.flag(r["id"], "id-in-sidecar", meta.sidecar_for(path).name)
         self.stats["ids-written"] += 1
         # the file name template (default {id}); a RAW's sidecar and a Live Photo clip are renamed with it
         wanted = self.new_name(r, pid, path, md, first_name, updates)
@@ -704,11 +722,104 @@ class Phase2:
                     if extension(clip.name) in VIDEO_EXT:
                         os.rename(clip, clip.with_name(Path(new.name).stem + clip.suffix))
             path = new
-        pending = self.m.db.execute("SELECT COUNT(*) FROM conflicts WHERE file_id=? AND status='pending'",
-                                    (r["id"],)).fetchone()[0]
+        pending = self.m.db.execute("SELECT COUNT(*) FROM conflicts WHERE file_id=? AND status='pending' AND "
+                                    "field != 'write'", (r["id"],)).fetchone()[0]
         self.update(r["id"], current_path=to_db(str(path)), stage="written", sha256_written=meta.sha256_file(path),
                     status="pending-conflict" if pending else "processed", **updates)
         self.m.event(self.run_id, r["id"], STAGE, "id-written", msg)
+        return True, msg
+
+    # -- write failures (Conflicts tab) ---------------------------------------------------------
+    def resolve_write(self, conflict_id: int, choice: str, apply_similar: bool = False) -> dict:
+        """Act on a 'write' conflict: exclude, corrupt, png, sidecar or retry (and the similar ones too)."""
+        first = self.m.db.execute("SELECT * FROM conflicts WHERE id=?", (conflict_id,)).fetchone()
+        if first is None:
+            raise ValueError(f"No conflict {conflict_id}")
+        if first["field"] != "write":
+            raise ValueError("That isn't a write failure")
+        if first["status"] != "pending":
+            raise ValueError("That conflict has already been resolved")
+        if choice not in ("exclude", "corrupt", "png", "sidecar", "retry"):
+            raise ValueError(f"'{choice}' isn't one of the options")
+        todo = [first]
+        if apply_similar:
+            todo += self.m.db.execute("SELECT * FROM conflicts WHERE status='pending' AND signature=? AND id != ? "
+                                      "ORDER BY id", (first["signature"], first["id"])).fetchall()
+        resolved, failed, skipped = 0, [], 0
+        for c in todo:
+            opts = {o["key"]: o for o in json.loads(c["candidates"])}
+            if choice not in opts:  # e.g. PNG for an animated GIF
+                skipped += 1
+                continue
+            r = self.row(c["file_id"])
+            try:
+                ok, msg = self._do_write_choice(r, choice)
+            except (MoveError, OSError, ValueError) as exc:
+                ok, msg = False, f"{type(exc).__name__}: {exc}"
+            if not ok:
+                failed.append({"id": c["id"], "path": r["current_path"], "why": msg})
+                self.m.db.commit()
+                continue
+            self.m.db.execute("UPDATE conflicts SET status='resolved', chosen=?, resolved_at=? WHERE id=?",
+                              (json.dumps({"key": choice, "source": opts[choice]["source"], "note": msg}),
+                               self.m.now(), c["id"]))
+            self.m.event(None, r["id"], "conflicts", f"resolved-write-{choice}", msg)
+            self.m.db.commit()
+            resolved += 1
+        return {"ok": not failed, "resolved": resolved, "failed": failed, "skipped": skipped}
+
+    def _do_write_choice(self, r, choice: str) -> tuple[bool, str]:
+        if r["status"] != "error":
+            return False, f"the photo is no longer waiting (status {r['status']})"
+        if not r["current_path"] or not Path(r["current_path"]).is_file():
+            return False, "the file isn't where the manifest says"
+        if choice == "exclude":
+            self.exclude(r, cf.WRITE_EXCLUDED, "ID couldn't be written")
+            return True, f"moved to excluded/{cf.WRITE_EXCLUDED}"
+        if choice == "corrupt":
+            self.exclude(r, "10-corrupt", "ID couldn't be written")
+            return True, "moved to excluded/10-corrupt"
+        if choice == "retry":
+            return self._write_id(r)
+        if choice == "sidecar":
+            return self._write_id(r, sidecar=True)
+        return self._to_png(r)
+
+    def _to_png(self, r) -> tuple[bool, str]:
+        """Lossless PNG copy that carries on with the photo's ID; the original goes to the excluded folder."""
+        from PIL import Image
+
+        src = Path(r["current_path"])
+        dest = free_name(src.with_suffix(".png"))
+        with Image.open(src) as im:
+            if (getattr(im, "n_frames", 1) or 1) > 1:
+                return False, "it has more than one frame - PNG would keep only the first"
+            im.load()
+            keep = {k: im.info[k] for k in ("icc_profile", "exif", "dpi") if k in im.info}
+            im.save(dest, "PNG", **keep)
+            before = im.convert("RGBA").tobytes()
+        with Image.open(dest) as back:
+            if back.convert("RGBA").tobytes() != before:
+                dest.unlink()
+                return False, "the PNG's pixels differ from the original - not used"
+        pid = r["pipeline_id"]
+        # the PNG keeps the photo's ID; the original gets a new one and is excluded pointing at the PNG
+        self.update(r["id"], pipeline_id=ids.new_id())
+        cols = {k: r[k] for k in r.keys() if k != "id"}
+        w, h = Image.open(dest).size
+        cols.update(pipeline_id=pid, current_path=to_db(str(dest)), ext="png", kind="image", size=dest.stat().st_size,
+                    width=w, height=h, sha256=meta.sha256_file(dest), sha256_written=None, status="processing",
+                    stage="deduped", derived_from=r["id"], updated_at=self.m.now(),
+                    rel_path=to_db(str(Path(r["rel_path"]).with_suffix(".png"))) + f"#png-{r['id']}")
+        have = {c[1] for c in self.m.db.execute("PRAGMA table_info(files)")}
+        cols = {k: v for k, v in cols.items() if k in have}
+        cur = self.m.db.execute(f"INSERT INTO files ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                                tuple(cols.values()))
+        new_id = cur.lastrowid
+        self.exclude(self.row(r["id"]), cf.WRITE_EXCLUDED, "converted to PNG", keeper_id=pid)
+        self.m.db.execute("UPDATE copies SET file_id=? WHERE file_id=?", (new_id, r["id"]))  # its history moves too
+        ok, msg = self._write_id(self.row(new_id))
+        return ok, (f"converted to PNG ({dest.name}); " + msg) if ok else msg
 
     # -- 7. checks ------------------------------------------------------------------------
     def burst_check(self, batch: str) -> None:
@@ -751,6 +862,91 @@ class Phase2:
             self.m.db.commit()
         return left == 0
 
+    # -- recheck pixel duplicates of multi-frame files (#91) ------------------------------------
+    def recheck_pixel_dups(self, dry_run: bool = False) -> dict:
+        """Pixel duplicates used to be matched on the first frame only. Re-hash every 02-pixel-dup copy (and its
+        keeper) where either is an animated or multi-page file; copies that no longer match go back to where they
+        came from, to be found again by the next phase 2 run. Kept multi-frame files get their fingerprint
+        refreshed so later matches use every frame."""
+        roots = {source: folder for _cat, source, folder in self.roots()}
+        multi = MULTI_FRAME_EXT
+        rows = self.m.db.execute(
+            "SELECT l.*, k.id AS kid, k.current_path AS kpath, k.ext AS kext FROM files l "
+            "LEFT JOIN files k ON k.pipeline_id = l.keeper_pipeline_id "
+            "WHERE l.status='excluded' AND l.excluded_reason LIKE '02-pixel-dup%'").fetchall()
+        rows = [r for r in rows if (r["ext"] or "") in multi or (r["kext"] or "") in multi]
+        kept = self.m.db.execute(
+            "SELECT id, current_path, pixel_hash FROM files WHERE pixel_hash IS NOT NULL AND "
+            "status NOT IN ('excluded', 'missing', 'waiting') AND ext IN (%s)" % ",".join("?" * len(multi)),
+            tuple(sorted(multi))).fetchall()
+        out_dir = self.cfg.reports_dir / "phase2"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(self.cfg.tz).strftime("%Y%m%d-%H%M%S")
+        csv_path = out_dir / f"recheck-pixel-dups{'-dry-run' if dry_run else ''}-{stamp}.csv"
+        stats = defaultdict(int)
+        hashes: dict[int, str | None] = {}
+
+        def new_hash(file_id, path):
+            if file_id not in hashes:
+                hashes[file_id] = meta.pixel_hash(path)[0] if path and Path(path).is_file() else None
+            return hashes[file_id]
+
+        say(f"{'Dry run - nothing moves. ' if dry_run else ''}Pixel duplicates to recheck (animated or multi-page): "
+            f"{len(rows):,}; kept multi-frame files to refresh: {len(kept):,}")
+        with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["pipeline_id", "result", "excluded_path", "back_to", "keeper_pipeline_id", "keeper_path"])
+            with Progress("Recheck pixel duplicates", total=len(rows)) as prog:
+                for r in rows:
+                    prog.set_extra(os.path.basename(r["current_path"] or ""))
+                    lh, kh = new_hash(r["id"], r["current_path"]), new_hash(r["kid"], r["kpath"])
+                    if lh is None or kh is None:
+                        stats["could-not-read"] += 1
+                        w.writerow([r["pipeline_id"], "could not read", r["current_path"], "",
+                                    r["keeper_pipeline_id"], r["kpath"]])
+                    elif lh == kh:
+                        stats["still-duplicate"] += 1
+                        if not dry_run:
+                            self.update(r["id"], pixel_hash=lh)
+                    else:
+                        root = roots.get(r["source"])
+                        dest = free_name(Path(root) / r["rel_path"]) if root else None
+                        stats["moved-back"] += 1
+                        w.writerow([r["pipeline_id"], "moved back" if not dry_run else "would move back",
+                                    r["current_path"], str(dest or ""), r["keeper_pipeline_id"], r["kpath"]])
+                        if not dry_run and dest is not None:
+                            self._move_back(r, dest, lh)
+                    prog.update()
+            with Progress("Refresh fingerprints", total=len(kept)) as prog:
+                for r in kept:
+                    prog.set_extra(os.path.basename(r["current_path"] or ""))
+                    h = new_hash(r["id"], r["current_path"])
+                    if h and h != r["pixel_hash"]:
+                        stats["fingerprints-refreshed"] += 1
+                        if not dry_run:
+                            self.update(r["id"], pixel_hash=h)
+                    prog.update()
+        self.m.db.commit()
+        say("Result: " + (", ".join(f"{v:,} {k}" for k, v in sorted(stats.items())) or "nothing to do"))
+        if stats["moved-back"] and not dry_run:
+            say("The photos moved back are found again by the next phase 2 run (Run batch) and get a new batch. "
+                "Metadata merged into the keeper earlier stays there.")
+        say(f"Report: {csv_path}")
+        return {"status": "finished", "stats": dict(stats), "report": str(csv_path)}
+
+    def _move_back(self, r, dest: Path, new_hash: str) -> None:
+        src = Path(r["current_path"])
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        transfer(str(src), dest, None, self.tc.verify)
+        side = meta.sidecar_for(src)
+        if side.is_file():
+            transfer(str(side), meta.sidecar_for(dest), None, self.tc.verify)
+        rel = to_db(str(dest.relative_to(Path({s: f for _c, s, f in self.roots()}[r["source"]]))))
+        self.update(r["id"], status="missing", stage=None, batch=None, excluded_reason=None,
+                    keeper_pipeline_id=None, current_path=to_db(str(dest)), rel_path=rel, pixel_hash=new_hash)
+        self.m.db.execute("DELETE FROM copies WHERE dup_file_id=? AND role='duplicate'", (r["id"],))
+        self.m.event(self.run_id, r["id"], STAGE, "moved-back-pixel-dup", "frames differ from the keeper (#91)")
+
     def report(self, batch: str | None, status: str) -> Path:
         out = self.cfg.reports_dir / "phase2"
         out.mkdir(parents=True, exist_ok=True)
@@ -780,6 +976,9 @@ class Phase2:
         self.run_id = self.m.start_run("phase2", batch)
         status, chosen = "finished", None
         try:
+            seeded = cf.seed_write(self.m)  # write failures from before 0.9.1 go on the Conflicts tab once
+            if seeded:
+                say(f"Write failures put on the Conflicts tab: {seeded:,}")
             if find:  # running many batches: the folders are walked once, before the first
                 self.find()
             self.assign_batches()
@@ -815,23 +1014,47 @@ def run_phase2(cfg, batch: str | None = None, find_only: bool = False, find: boo
         p.close()
 
 
+def resolve_write(cfg, conflict_id: int, choice: str, apply_similar: bool = False) -> dict:
+    p = Phase2(cfg)
+    try:
+        return p.resolve_write(conflict_id, choice, apply_similar)
+    finally:
+        p.close()
+
+
+def recheck_pixel_dups(cfg, dry_run: bool = False) -> dict:
+    p = Phase2(cfg)
+    try:
+        return p.recheck_pixel_dups(dry_run)
+    finally:
+        p.close()
+
+
 def run_batches(cfg, count: int | None) -> dict:
     """Run batches one after another: `count` of them, or all waiting (None). Stops when none is left,
     when a batch doesn't finish (it would be picked again), or on Stop."""
     totals: dict[str, int] = {}
     done: list[str] = []
-    m = Manifest(cfg.manifest, cfg.tz)
-    try:
-        waiting = m.db.execute("SELECT COUNT(*) FROM batches WHERE status IN ('planned', 'processing')").fetchone()[0]
-    finally:
-        m.close()
-    target = waiting if count is None else count
+
+    def waiting() -> int:
+        m = Manifest(cfg.manifest, cfg.tz)
+        try:
+            return m.db.execute("SELECT COUNT(*) FROM batches WHERE status IN ('planned', 'processing')").fetchone()[0]
+        finally:
+            m.close()
+
     status, last = "finished", None
     n = 0
     try:
         while count is None or n < count:
+            left = waiting()
+            if n and not left:  # all done: no extra header, no empty report (#90)
+                break
             n += 1
-            say(f"=== Batch {n} of {target if count is not None else f'{target} waiting'} ===")
+            if count is None:
+                say(f"=== Batch {n} of {len(done) + left} waiting ===")
+            else:
+                say(f"=== Batch {n} of {count} ===")
             res = run_phase2(cfg, find=(n == 1))
             for k, v in res["stats"].items():
                 totals[k] = totals.get(k, 0) + v

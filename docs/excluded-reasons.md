@@ -16,6 +16,7 @@ reason.
 | `10-corrupt` | stage 2 | Unreadable or truncated |
 | `12-blurry-accidental` | stage 9 | A-Eye reject: blurry, badly exposed or accidental |
 | `14-sidecars` | stage 9 | A sidecar whose contents were merged into its image |
+| `17-write-failed` | Conflicts tab | The ID couldn't be written and you chose **Exclude** (e.g. BMP), or the original of a photo converted to PNG. A BMP saved as PNG can be dropped back in for processing |
 | `pdf-source` | triage | The original PDF, after ScanSplitter split its photo pages out (#58) |
 
 Not excluded (decided 27 Nov 2026):

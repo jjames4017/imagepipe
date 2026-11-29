@@ -288,4 +288,170 @@ def test_run_batches_count_and_all(tmp_path, monkeypatch, capfd):
     assert err.count("=== Batch") == 2 and err.count("Photos to read in") == 1   # folders walked once, not per batch
     rest = run_batches(cfg, None)
     assert rest["status"] == "finished" and rest["batches"] == ["2010-03", "2010-04"]
+    err = capfd.readouterr().err
+    assert "Batch 2 of 2 waiting" in err and "Batch 3 of" not in err and "No batch waiting" not in err   # #90
+    assert run_batches(cfg, 5)["batches"] == []   # more asked than waiting: stops, no extra header
+    assert "Batch 2 of 5" not in capfd.readouterr().err
     assert run_batches(cfg, None)["batches"] == []
+
+
+def gif(frames, comment: bytes | None = None) -> bytes:
+    """An (animated) GIF from a list of colours; a comment makes exiftool put its XMP after the image data."""
+    ims = [Image.new("RGB", (60, 40), (c * 25, 255 - c * 25, 40)) for c in frames]
+    buf = io.BytesIO()
+    kw = {"comment": comment} if comment else {}
+    if len(ims) > 1:
+        ims[0].save(buf, "GIF", save_all=True, append_images=ims[1:], loop=0, **kw)
+    else:
+        ims[0].save(buf, "GIF", **kw)
+    return buf.getvalue()
+
+
+def test_pixel_hash_every_frame(tmp_path):
+    """#91: two animated files with the same first frame are different; ordinary photos keep their old hash."""
+    a, b = tmp_path / "a.gif", tmp_path / "b.gif"
+    a.write_bytes(gif([1, 2]))
+    b.write_bytes(gif([1, 3]))
+    assert meta.pixel_hash(a)[0] != meta.pixel_hash(b)[0]
+    assert meta.frame_count(a) == 2
+    one = tmp_path / "one.png"
+    one.write_bytes(png())
+    import hashlib
+
+    with Image.open(one) as im:
+        im.load()
+        old = hashlib.sha256(f"{im.mode}|{im.size[0]}x{im.size[1]}|".encode())
+        old.update(im.tobytes())
+    assert meta.pixel_hash(one)[0] == old.hexdigest()
+
+
+@needs_exiftool
+def test_gif_id_reads_back_when_xmp_after_frames(tmp_path, monkeypatch):
+    """GIFs whose XMP sits after the image data used to fail 'the ID didn't read back' (exiftool -fast2)."""
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    images = stack / "sorted" / "images" / "g"
+    images.mkdir(parents=True)
+    (images / "anim.gif").write_bytes(gif([4, 5, 6], comment=b"hello"))
+    run_phase2(cfg)
+    m = Manifest(cfg.manifest, cfg.tz)
+    r = m.db.execute("SELECT * FROM files").fetchone()
+    assert r["status"] == "processed", r["status"]
+    m.close()
+
+
+@needs_exiftool
+def test_recheck_pixel_dups_moves_back_different_animations(tmp_path, monkeypatch):
+    from imagepipe.phase2.run import recheck_pixel_dups
+
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    images = stack / "sorted" / "images" / "motion"
+    images.mkdir(parents=True)
+    (images / "one-MOTION.gif").write_bytes(gif([7, 8]))
+    (images / "two-MOTION.gif").write_bytes(gif([7, 9]))
+
+    def first_frame_only(path):  # how 0.9.0 and earlier hashed
+        import hashlib
+
+        with Image.open(path) as im:
+            im.load()
+            h = hashlib.sha256(f"{im.mode}|{im.size[0]}x{im.size[1]}|".encode())
+            h.update(im.tobytes())
+            return h.hexdigest(), None
+
+    monkeypatch.setattr(meta, "pixel_hash", first_frame_only)
+    run_phase2(cfg)
+    monkeypatch.undo()
+    monkeypatch.setenv("IMAGEPIPE_FILESTACK", str(stack))
+    m = Manifest(cfg.manifest, cfg.tz)
+    gone = m.db.execute("SELECT * FROM files WHERE status='excluded'").fetchone()
+    assert gone["excluded_reason"].startswith("02-pixel-dup")
+    m.close()
+
+    dry = recheck_pixel_dups(cfg, dry_run=True)
+    assert dry["stats"]["moved-back"] == 1
+    m = Manifest(cfg.manifest, cfg.tz)
+    assert m.db.execute("SELECT status FROM files WHERE id=?", (gone["id"],)).fetchone()[0] == "excluded"
+    m.close()
+
+    res = recheck_pixel_dups(cfg)
+    assert res["stats"]["moved-back"] == 1
+    m = Manifest(cfg.manifest, cfg.tz)
+    back = m.db.execute("SELECT * FROM files WHERE id=?", (gone["id"],)).fetchone()
+    assert back["status"] == "missing" and back["batch"] is None and back["excluded_reason"] is None
+    assert Path(back["current_path"]).is_file() and "/sorted/images/motion/" in back["current_path"]
+    assert m.db.execute("SELECT COUNT(*) FROM copies WHERE dup_file_id=?", (gone["id"],)).fetchone()[0] == 0
+    m.close()
+
+    run_phase2(cfg)  # found again, gets its own batch, kept this time
+    m = Manifest(cfg.manifest, cfg.tz)
+    again = m.db.execute("SELECT * FROM files WHERE id=?", (gone["id"],)).fetchone()
+    assert again["status"] == "processed"
+    m.close()
+
+
+@needs_exiftool
+def test_write_failed_goes_to_conflicts_and_options(tmp_path, monkeypatch):
+    from imagepipe.phase2.run import resolve_write
+
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    images = stack / "sorted" / "images" / "tiles"
+    images.mkdir(parents=True)
+    for i, name in enumerate(("ex.bmp", "conv.bmp", "side.bmp")):
+        Image.new("RGB", (80, 60), (40 * i, 10, 10)).save(images / name, "BMP")
+    res = run_phase2(cfg)
+    assert res["stats"]["write-failed"] == 3
+    m = Manifest(cfg.manifest, cfg.tz)
+    cons = {Path(r["rel_path"]).name: r for r in m.db.execute(
+        "SELECT c.*, f.rel_path FROM conflicts c JOIN files f ON f.id=c.file_id WHERE c.field='write'")}
+    assert set(cons) == {"ex.bmp", "conv.bmp", "side.bmp"}
+    c = cons["ex.bmp"]
+    assert c["signature"] == "write|bmp|format"
+    keys = [o["key"] for o in json.loads(c["candidates"])]
+    assert keys == ["exclude", "corrupt", "png", "sidecar", "retry"]
+    m.close()
+
+    out = resolve_write(cfg, cons["ex.bmp"]["id"], "exclude")
+    assert out["resolved"] == 1
+    out = resolve_write(cfg, cons["conv.bmp"]["id"], "png")
+    assert out["resolved"] == 1, out
+    out = resolve_write(cfg, cons["side.bmp"]["id"], "sidecar")
+    assert out["resolved"] == 1, out
+    with pytest.raises(ValueError, match="already been resolved"):
+        resolve_write(cfg, cons["ex.bmp"]["id"], "retry")
+
+    m = Manifest(cfg.manifest, cfg.tz)
+    ex = m.db.execute("SELECT * FROM files WHERE id=?", (cons["ex.bmp"]["file_id"],)).fetchone()
+    assert ex["status"] == "excluded" and "/sorted/excluded/17-write-failed/" in ex["current_path"]
+    orig = m.db.execute("SELECT * FROM files WHERE id=?", (cons["conv.bmp"]["file_id"],)).fetchone()
+    pngrow = m.db.execute("SELECT * FROM files WHERE derived_from=?", (orig["id"],)).fetchone()
+    assert orig["status"] == "excluded" and orig["keeper_pipeline_id"] == pngrow["pipeline_id"]
+    assert pngrow["status"] == "processed" and pngrow["current_path"].endswith(pngrow["pipeline_id"] + ".png")
+    with Image.open(pngrow["current_path"]) as a, Image.open(orig["current_path"]) as b:
+        assert a.convert("RGB").tobytes() == b.convert("RGB").tobytes()
+    side = m.db.execute("SELECT * FROM files WHERE id=?", (cons["side.bmp"]["file_id"],)).fetchone()
+    assert side["status"] == "processed" and side["current_path"].endswith(side["pipeline_id"] + ".bmp")
+    assert meta.sidecar_for(side["current_path"]).is_file()
+    assert m.db.execute("SELECT 1 FROM flags WHERE file_id=? AND flag='id-in-sidecar'", (side["id"],)).fetchone()
+    m.close()
+    rc = ready_check(cfg)
+    text = Path(rc["report"]).read_text()
+    assert side["pipeline_id"] not in [ln.split(",")[0] for ln in text.splitlines() if "ID not in" in ln]
+
+
+def test_seed_write_failures_from_older_runs(tmp_path, monkeypatch):
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    from imagepipe.phase2.run import Phase2
+
+    p = Phase2(cfg)  # creates the phase 2 tables
+    p.close()
+    m = Manifest(cfg.manifest, cfg.tz)
+    m.db.execute("INSERT INTO files (source, rel_path, top_folder, size, mtime, ext, status, current_path) "
+                 "VALUES ('sorted/images', 'x/old.gif', 'x', 1, 0, 'gif', 'error', '/nowhere/old.gif')")
+    fid = m.db.execute("SELECT id FROM files").fetchone()[0]
+    m.event(None, fid, "phase2", "write-failed", "the ID didn't read back from the written copy")
+    m.db.commit()
+    assert cf.seed_write(m) == 1
+    assert cf.seed_write(m) == 0  # once
+    c = m.db.execute("SELECT * FROM conflicts").fetchone()
+    assert c["field"] == "write" and c["signature"] == "write|gif|readback"
+    m.close()

@@ -215,8 +215,18 @@ def sha256_file(path: str | Path) -> str:
     return h.hexdigest()
 
 
+def frame_count(path: str | Path) -> int:
+    """Frames (pages) in an image; 1 when it can't be read."""
+    try:
+        with Image.open(path) as im:
+            return getattr(im, "n_frames", 1) or 1
+    except Exception:  # noqa: BLE001
+        return 1
+
+
 def pixel_hash(path: str | Path) -> tuple[str | None, str | None]:
     """(hash of the decoded pixels, error). Decodes the whole image: that is the decode check.
+    Multi-frame files (animated GIF/PNG/WebP, multi-page TIFF) hash every frame.
 
     RAW files are not decoded here (no RAW decoder in the image); (None, None).
     """
@@ -224,9 +234,19 @@ def pixel_hash(path: str | Path) -> tuple[str | None, str | None]:
         return None, None
     try:
         with Image.open(path) as im:
+            frames = getattr(im, "n_frames", 1) or 1
             im.load()
             h = hashlib.sha256(f"{im.mode}|{im.size[0]}x{im.size[1]}|".encode())
-            h.update(im.tobytes())
+            if frames == 1:  # unchanged for ordinary photos, so stored fingerprints stay valid
+                h.update(im.tobytes())
+                return h.hexdigest(), None
+            # animated GIF/PNG/WebP, multi-page TIFF: every frame counts, not just the first (#91)
+            h.update(f"frames={frames}|".encode())
+            for i in range(frames):
+                im.seek(i)
+                frame = im.convert("RGBA")
+                h.update(f"{frame.size[0]}x{frame.size[1]}|".encode())
+                h.update(frame.tobytes())
             return h.hexdigest(), None
     except Exception as exc:  # noqa: BLE001 - any failure is a failed decode
         return None, f"{type(exc).__name__}: {exc}"[:300]
@@ -294,8 +314,8 @@ class Tools:
 
 
 def safe_write(tools: Tools, path: Path, values: dict, ident: str | None = None,
-               regions_json: dict | None = None) -> tuple[bool, str]:
-    """Write tags into `path` safely. RAW: into its sidecar instead. Returns (ok, message).
+               regions_json: dict | None = None, sidecar: bool = False) -> tuple[bool, str]:
+    """Write tags into `path` safely. RAW (or sidecar=True): into its .xmp sidecar instead. Returns (ok, message).
 
     A copy is written first; it must open (Pillow, for formats Pillow reads) and read back
     the ID; only then does it replace the original. The original is untouched on failure.
@@ -304,14 +324,20 @@ def safe_write(tools: Tools, path: Path, values: dict, ident: str | None = None,
     path = Path(path)
     if "\n" in str(path):
         return False, "path contains a newline"
-    target = sidecar_for(path) if is_raw(path) else path
-    if is_raw(path) and not target.exists():  # a new sidecar from the RAW's own XMP + the new tags
+    in_sidecar = sidecar or is_raw(path)
+    target = sidecar_for(path) if in_sidecar else path
+    if in_sidecar and not target.exists():  # a new sidecar from the RAW's own XMP + the new tags
         args = ["-m", "-P", *tag_args(values), "-o", str(target), str(path)]
         out = _run(et, args)
         if not target.exists():
             return False, f"sidecar not created: {out[:200]}"
         if regions_json:
-            return _write_regions(et, target, regions_json)
+            ok, msg = _write_regions(et, target, regions_json)
+            if not ok:
+                return ok, msg
+        if ident and str(tools.r.read(str(target), ("-XMP-dc:Identifier",)).get("Identifier") or "") != ident:
+            target.unlink()
+            return False, "the ID didn't read back from the new sidecar"
         return True, f"sidecar {target.name} created"
     tmp = target.with_name(f".ipw-{uuid.uuid4().hex[:8]}-{target.name}")
     try:
@@ -324,7 +350,7 @@ def safe_write(tools: Tools, path: Path, values: dict, ident: str | None = None,
             ok, msg = _write_regions(et, tmp, regions_json)
             if not ok:
                 return False, msg
-        if not is_raw(path) and target.suffix.lower() != ".xmp":
+        if not in_sidecar and target.suffix.lower() != ".xmp":
             try:
                 with Image.open(tmp) as im:
                     im.load()

@@ -38,17 +38,19 @@ def problems(m, tools, r) -> list[str]:
     if not path.is_file():
         out.append("file missing")
         return out
+    side = meta.is_raw(path) or m.db.execute("SELECT 1 FROM flags WHERE file_id=? AND flag='id-in-sidecar'",
+                                             (r["id"],)).fetchone() is not None
     if r["pipeline_id"]:
-        src = meta.sidecar_for(path) if meta.is_raw(path) else path
+        src = meta.sidecar_for(path) if side else path
         got = tools.r.read(str(src), ("-XMP-dc:Identifier",)).get("Identifier") if src.is_file() else None
         if got != r["pipeline_id"]:
-            out.append("ID not in the metadata" + (" (RAW sidecar)" if meta.is_raw(path) else ""))
+            out.append("ID not in the metadata" + (" (sidecar)" if side else ""))
     if not r["date_taken"] and not r["undated"]:
         out.append("no date and not marked undated")
     n = m.db.execute("SELECT COUNT(*) FROM conflicts WHERE file_id=? AND status='pending'", (r["id"],)).fetchone()[0]
     if n:
         out.append(f"{n} conflict(s) waiting for review")
-    own = meta.sidecar_for(path) if meta.is_raw(path) else None
+    own = meta.sidecar_for(path) if side else None
     for cand in [path.with_name(path.name + s) for s in STRAY] + [path.with_suffix(s) for s in STRAY]:
         if cand.is_file() and cand != own and cand != path:
             out.append(f"stray sidecar {cand.name}")

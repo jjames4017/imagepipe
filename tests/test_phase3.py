@@ -240,6 +240,29 @@ def test_ml_server_handler():
         srv.shutdown()
 
 
+def test_ml_vector_unwraps_new_transformers_output():
+    """Newer transformers return BaseModelOutputWithPooling from get_*_features; the tensor is pooler_output."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("mlserver", Path(__file__).parents[1] / "ml" / "server.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class Tensor:
+        def norm(self, **kw):
+            return 1
+
+    class Output:
+        def __init__(self, t):
+            self.pooler_output = t
+
+    t = Tensor()
+    assert mod.SiglipBackend.vector(t) is t  # older transformers: the tensor itself
+    assert mod.SiglipBackend.vector(Output(t)) is t  # newer: wrapped
+    with pytest.raises(TypeError):
+        mod.SiglipBackend.vector(object())
+
+
 @needs_exiftool
 def test_raw_pair_and_raw_without_preview(tmp_path, monkeypatch):
     cfg, stack, fake = setup(tmp_path, monkeypatch)
