@@ -316,3 +316,18 @@ def test_id_prefix_change_keeps_old_prefix_recognised(web):
     r = post(base, "/api/config", {"data": data})
     assert not r["ok"] and "capital letters" in r["error"]
     ids.configure()  # back to IP for the other tests
+
+
+def test_finished_progress_bar_logged_in_order(tmp_path):
+    from imagepipe.progress import FINAL_MARK
+    from imagepipe.web.server import JobRunner
+
+    jr = JobRunner.__new__(JobRunner)
+    jr.lock = threading.Lock()
+    job = {"lines": [], "progress": {}}
+    jr._line(job, "[Stage 2 write ID b1] | 1/2 files ( 50.0%)")
+    jr._line(job, "[Stage 2 write ID b1] | 2/2 files (100.0%)" + FINAL_MARK)
+    jr._line(job, "=== Batch 2 of 2 ===")
+    jr._line(job, "[Stage 1 b2] | 0/1 files (  0.0%)")
+    assert job["lines"] == ["[Stage 2 write ID b1] | 2/2 files (100.0%)", "=== Batch 2 of 2 ==="]   # in order, once
+    assert list(job["progress"]) == ["Stage 1 b2"]

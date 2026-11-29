@@ -161,7 +161,10 @@ class Progress:
             if self.tty:
                 self.stream.write("\r\x1b[2K" + text + ("\n" if final else ""))
             else:
-                self.stream.write(text + "\n")
+                # under the web UI a finished bar is marked, so it goes into the log in its place, before
+                # whatever is printed next (FINAL_MARK, stripped by the web UI)
+                mark = FINAL_MARK if final and os.environ.get("IMAGEPIPE_WEB_JOB") else ""
+                self.stream.write(text + mark + "\n")
             self.stream.flush()
         except Exception:
             pass
@@ -171,6 +174,7 @@ class Progress:
             log.info(text)
 
 
+FINAL_MARK = "\x1e"
 COLUMNS = ("phase", "done", "pct", "rate", "data", "elapsed", "eta", "detail")
 _DONE_RE = re.compile(r"^([\d,]+(?:/[\d,]+)? \S+?)(?: \(\s*([\d.]+%)\))?$")
 

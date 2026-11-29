@@ -274,7 +274,7 @@ def test_no_false_bursts_for_scans(tmp_path, monkeypatch):
 
 
 @needs_exiftool
-def test_run_batches_count_and_all(tmp_path, monkeypatch):
+def test_run_batches_count_and_all(tmp_path, monkeypatch, capfd):
     from imagepipe.phase2.run import run_batches
 
     cfg, stack = make_cfg(tmp_path, monkeypatch)
@@ -284,6 +284,8 @@ def test_run_batches_count_and_all(tmp_path, monkeypatch):
         (images / f"m{month}.jpg").write_bytes(jpeg(color=(30 * i, 1, 1), date=f"2010:{month}:05 10:00:00"))
     two = run_batches(cfg, 2)
     assert two["status"] == "finished" and two["batches"] == ["2010-01", "2010-02"]       # #85
+    err = capfd.readouterr().err
+    assert err.count("=== Batch") == 2 and err.count("Photos to read in") == 1   # folders walked once, not per batch
     rest = run_batches(cfg, None)
     assert rest["status"] == "finished" and rest["batches"] == ["2010-03", "2010-04"]
     assert run_batches(cfg, None)["batches"] == []

@@ -476,11 +476,7 @@ class Phase2:
             for r in rows:
                 by_sha[r["sha256"]].append(r)
             for sha, group in by_sha.items():
-                earlier = self.m.db.execute(
-                    "SELECT * FROM files WHERE (sha256=? OR sha256_written=?) AND pipeline_id IS NOT NULL "
-                    "AND (batch IS NULL OR batch != ?) "
-                    "AND status NOT IN ('excluded', 'missing', 'waiting', 'error', 'held') ORDER BY id LIMIT 1",
-                    (sha, sha, batch)).fetchone()
+                earlier = self.earlier_copy(sha, batch)
                 if earlier is None and len(group) == 1:
                     prog.update()  # checked: no copy
                     continue
@@ -534,11 +530,23 @@ class Phase2:
                     except (MoveError, OSError) as exc:
                         self.m.event(self.run_id, lose["id"], STAGE, "exclude-failed", str(exc))
                         self.stats["errors"] += 1
-                    prog.update()
-                self.m.db.commit()
+                self.m.db.commit()  # (photos were counted once already, in the byte-identical pass)
             self.m.db.execute("UPDATE files SET stage='deduped' WHERE batch=? AND status='processing' AND "
                               "stage='fingerprinted'", (batch,))
             self.m.db.commit()
+
+    def earlier_copy(self, sha: str, batch: str):
+        """The first earlier kept photo with these bytes (as found, or as written). Two lookups, each on its own
+        index: one query with sha256=? OR sha256_written=? made SQLite scan the whole table for every photo."""
+        best = None
+        for col in ("sha256", "sha256_written"):
+            r = self.m.db.execute(
+                f"SELECT * FROM files WHERE {col}=? AND pipeline_id IS NOT NULL AND (batch IS NULL OR batch != ?) "
+                "AND status NOT IN ('excluded', 'missing', 'waiting', 'error', 'held') ORDER BY id LIMIT 1",
+                (sha, batch)).fetchone()
+            if r is not None and (best is None or r["id"] < best["id"]):
+                best = r
+        return best
 
     def _takeout_to_keeper(self, keeper, lose) -> None:
         if lose["takeout"] and not self.row(keeper["id"])["takeout"]:
@@ -760,14 +768,15 @@ class Phase2:
         return path
 
     # -- the run ----------------------------------------------------------------------------
-    def run(self, batch: str | None = None, find_only: bool = False) -> dict:
+    def run(self, batch: str | None = None, find_only: bool = False, find: bool = True) -> dict:
         if not self.p2.enabled:
             raise Phase2Error("Phase 2 is switched off (phase2.enabled: false). It stays off until the PhotoPrism "
                               "export exists; switch it on in Settings > Phase 2 when you are ready.")
         self.run_id = self.m.start_run("phase2", batch)
         status, chosen = "finished", None
         try:
-            self.find()
+            if find:  # running many batches: the folders are walked once, before the first
+                self.find()
             self.assign_batches()
             if not find_only:
                 chosen = self.pick(batch)
@@ -793,10 +802,10 @@ class Phase2:
         return {"status": status, "batch": chosen, "stats": dict(self.stats), "report": str(path)}
 
 
-def run_phase2(cfg, batch: str | None = None, find_only: bool = False) -> dict:
+def run_phase2(cfg, batch: str | None = None, find_only: bool = False, find: bool = True) -> dict:
     p = Phase2(cfg)
     try:
-        return p.run(batch, find_only)
+        return p.run(batch, find_only, find)
     finally:
         p.close()
 
@@ -818,7 +827,7 @@ def run_batches(cfg, count: int | None) -> dict:
         while count is None or n < count:
             n += 1
             say(f"=== Batch {n} of {target if count is not None else f'{target} waiting'} ===")
-            res = run_phase2(cfg)
+            res = run_phase2(cfg, find=(n == 1))
             for k, v in res["stats"].items():
                 totals[k] = totals.get(k, 0) + v
             if res["status"] != "finished":

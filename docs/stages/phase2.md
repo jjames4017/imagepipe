@@ -34,7 +34,8 @@ one (`pp-` batches from the PhotoPrism export first, undated batches last).
 One batch per run, unless a number of batches (or `all`) is given: then batches
 run one after another, each with its own report, and the run stops early when
 none is left, when a batch doesn't finish (it would be picked again - see its
-report), or on Stop. Photos waiting in the Conflicts tab don't stop it.
+report), or on Stop. Photos waiting in the Conflicts tab don't stop it. The folders are
+walked once, before the first batch.
 
 ## What a run does
 
