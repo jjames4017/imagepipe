@@ -80,6 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_reviews_file ON reviews (file_id);
 """
 DEST = {"screenshot": "06-screenshot", "meme": "07-meme-graphic"}
 BURST_SECONDS = 5
+CROP_CHECKS = 3  # most similar 'same scene, different hash' candidates checked for a crop, per photo
 
 
 def has_human_work(md: dict) -> bool:
@@ -266,13 +267,23 @@ class Phase3(Phase2):
                 out.append((self.pool_ids[start + int(i)], float(sims[i]) * 100.0))
         return sorted(out, key=lambda x: -x[1])
 
-    def album_regions(self, r) -> int:
-        """Photos on this scan if it's an album page (2 or more), else 0."""
+    def album_check(self, r) -> dict | None:
+        """For a page-shaped scan: how many photos it holds by its shape (seams, prints on paper) and by Ollama.
+        Either one finding 2 or more makes it an album page. None if it isn't one (or you said it isn't)."""
         if not ft.page_shaped(r["width"], r["height"]) or self.m.db.execute(
                 "SELECT 1 FROM flags WHERE file_id=? AND flag='not-album-page'", (r["id"],)).fetchone():
-            return 0
-        n = ft.photo_regions(r["current_path"])
-        return n if n >= 2 else 0
+            return None
+        shape = ft.album_count(r["current_path"])
+        found = {"shape": shape}
+        if self.ollama:
+            try:
+                ans = ft.ask_ollama_album(self.ollama[0], self.ollama[1], ft.load(r["current_path"], 1024))
+                found.update(ollama=ans["photos"], ollama_why=ans["why"])
+                self.stats["asked-ollama-album"] += 1
+            except ft.MLError as exc:
+                found["ollama_error"] = str(exc)[:120]
+        n = max(shape, found.get("ollama") or 0)
+        return found | {"regions": n} if n >= 2 else None
 
     def _album(self, file_id: int) -> bool:
         return file_id in self.album_ids or self.m.db.execute(
@@ -302,6 +313,7 @@ class Phase3(Phase2):
                 if s >= floor * 100:
                     cands.append((oid, s))
         best = None
+        crop_todo = []
         for oid, esim in sorted(cands, key=lambda x: -x[1])[:10]:
             o = self.row(oid)
             if o is None or self._album(oid) or self.burst_pair(r, o) or (o["status"] == "excluded" and
@@ -314,22 +326,37 @@ class Phase3(Phase2):
                 auto = hsim >= self.p3.auto_similarity and esim >= self.p3.auto_similarity
                 m = {"other": o, "emb": round(esim, 1), "hash": round(hsim, 1), "kind": "duplicate",
                      "sim": round(min(esim, hsim), 1), "action": "auto" if auto else "review"}
-            else:  # same scene by the model, different by the hash: one may be a crop of the other
-                small, big = (r, o) if (r["width"] or 0) * (r["height"] or 0) <= (o["width"] or 0) * (o["height"] or 0) \
-                    else (o, r)
-                cm, scene = ft.crop_relation(small["current_path"], big["current_path"]) if esim >= floor * 100 \
-                    else (0.0, None)
-                if cm < 50:
-                    continue
-                m = {"other": o, "emb": round(esim, 1), "hash": round(hsim, 1), "crop": cm, "kind": "crop",
-                     "sim": round(esim, 1), "action": "review"}
-                # which one shows more of the scene (#94): the keeper for a crop, whatever its pixel count
-                if scene is not None and scene < 0.95:
-                    m["shows_more"] = big["id"]
-                elif scene is not None and scene > 1.05:
-                    m["shows_more"] = small["id"]
-                if scene is not None:
-                    m["scene"] = scene
+                if best is None or (m["kind"], m["sim"]) > (best["kind"], best["sim"]):
+                    best = m
+            elif len(crop_todo) < CROP_CHECKS:  # same scene by the model, not by the hash: maybe a crop
+                crop_todo.append((o, esim, hsim))
+        if best is not None and best["kind"] == "duplicate" or not crop_todo:
+            return best  # a duplicate beats any crop: no feature matching needed
+
+        def check(item):
+            o, esim, hsim = item
+            small, big = (r, o) if (r["width"] or 0) * (r["height"] or 0) <= (o["width"] or 0) * (o["height"] or 0) \
+                else (o, r)
+            return item, small, big, ft.crop_relation(small["current_path"], big["current_path"])
+
+        self.stats["crop-checks"] += len(crop_todo)
+        if len(crop_todo) == 1:
+            results = [check(crop_todo[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=max(1, min(self.p3.workers, len(crop_todo)))) as pool:
+                results = list(pool.map(check, crop_todo))
+        for (o, esim, hsim), small, big, (cm, scene) in results:
+            if cm < 50:
+                continue
+            m = {"other": o, "emb": round(esim, 1), "hash": round(hsim, 1), "crop": cm, "kind": "crop",
+                 "sim": round(esim, 1), "action": "review"}
+            # which one shows more of the scene (#94): the keeper for a crop, whatever its pixel count
+            if scene is not None and scene < 0.95:
+                m["shows_more"] = big["id"]
+            elif scene is not None and scene > 1.05:
+                m["shows_more"] = small["id"]
+            if scene is not None:
+                m["scene"] = scene
             if best is None or (m["kind"], m["sim"]) > (best["kind"], best["sim"]):  # 'duplicate' > 'crop'
                 best = m
         return best
@@ -480,9 +507,10 @@ class Phase3(Phase2):
                     self.review("classify", r, c["dest"], detail, False)
                     self.stats[f"review:{c['dest']}"] += 1
                     continue  # waiting for review: not used as a duplicate keeper meanwhile
-                regions = self.album_regions(r)
-                if regions:  # several photos on one scan: not a duplicate of anything (#93)
-                    detail = {"regions": regions, "size": f"{r['width']}x{r['height']}"}
+                album = self.album_check(r)
+                if album:  # several photos on one scan: not a duplicate of anything (#93)
+                    regions = album["regions"]
+                    detail = album | {"size": f"{r['width']}x{r['height']}"}
                     report_rows.append([batch, r["pipeline_id"], r["current_path"], "album page",
                                         "needs splitting", "review", json.dumps(detail)])
                     self.album_ids.add(r["id"])

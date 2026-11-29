@@ -55,6 +55,11 @@ in the same run, and small photos waiting in `09-small-no-match`):
 | the model says same scene, the hash disagrees, and feature matching finds one image inside the other | **crop** - always review |
 | below | different photos |
 
+For speed, only the 3 most similar "same scene, different hash" candidates of a
+photo are checked for a crop (exact and near duplicates are looked for among the
+10 most similar), each image's feature points are worked out once and remembered,
+and the checks run in parallel (`workers`). The summary counts `crop-checks`.
+
 The better copy is chosen as in stage 4: pixel count, format, metadata, file size;
 on a tie the one with faces wins. For a **crop**, the copy that shows **more of the
 scene** (the one the other is cut from) is kept, even if it has fewer pixels; the
@@ -64,13 +69,22 @@ never duplicates of each other. Within a batch the biggest photos are checked
 first, so a smaller copy finds its original.
 
 **Album pages** (#93) - a big, page-shaped scan (A4, Letter, 8x10 or 4:3, long
-edge 2,400 px or more) with two or more prints on a light page - prints may touch
-each other (an L, T or stepped outline counts as several) and run off the page edge -
-aren't
+edge 2,400 px or more) holding two or more photos - aren't
 compared with other photos as duplicates or crops, and nothing is compared with
 them. Each goes to review as **Album page?**: **Yes** keeps it and flags it
 `album-page` (for splitting, e.g. with ScanSplitter, later); **Not an album page**
 keeps it as an ordinary photo and it isn't asked again.
+
+Each page-shaped scan gets two checks, and **either one** finding two or more photos
+makes it an album page (the card shows both):
+
+- **Shape** - prints on light paper (touching prints in an L, T or stepped outline
+  count as several; prints may run off the page edge), and straight **seams**: lines
+  running right across where one print stops and the next begins (prints edge to
+  edge, or stacked in a line).
+- **Ollama** (when set up) is asked how many separate photographs the scan holds.
+
+A false alarm costs one click; a missed album page could be compared as a crop.
 
 **Small photos** (long edge below phase 2's `low_res_pixels`) with no bigger match
 move to `excluded/09-small-no-match` (review if they carry your work). They stay

@@ -627,7 +627,8 @@ async function loadReviews(off) {
     const d = it.detail || {};
     const facts = it.kind === "classify" ? `${esc(d.class)} - ${d.confidence}% sure<div class="muted">${esc(d.how || "")}</div>`
       : it.kind === "small" ? `long edge ${d.long_edge}px${d.human_work ? " - has your work" : ""}`
-      : it.kind === "album" ? `${d.regions} photos on one ${esc(d.size || "")} scan - it isn't compared with other photos as a duplicate`
+      : it.kind === "album" ? `${d.regions} photos on one ${esc(d.size || "")} scan - it isn't compared with other photos as a duplicate` +
+        `<div class="muted">shape check: ${d.shape ?? "?"}${d.ollama !== undefined ? ` - Ollama: ${d.ollama}${d.ollama_why ? " (" + esc(d.ollama_why) + ")" : ""}` : d.ollama_error ? " - Ollama not reachable" : ""}</div>`
       : `image model ${d.emb}% / hash ${d.hash}%${d.crop !== undefined ? ` / crop match ${d.crop}%` : ""}` +
         (d.why_keep ? `<div class="muted">Kept copy chosen because it ${d.why_keep === "shows more of the scene" ? "shows more of the scene" : "is " + esc(d.why_keep)}` +
           `${d.fewer_pixels ? " - note: it has fewer pixels than the other" : ""}</div>` : "");

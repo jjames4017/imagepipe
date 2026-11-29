@@ -35,8 +35,8 @@ def fake_vec(im: Image.Image) -> list[float]:
 
 
 class FakeServers:
-    def __init__(self, ollama_answer=None):
-        self.calls = {"embed": 0, "ollama": 0}
+    def __init__(self, ollama_answer=None, album_photos=None):
+        self.calls = {"embed": 0, "ollama": 0, "album": 0}
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -70,6 +70,9 @@ class FakeServers:
                         embs.append(fake_vec(im))
                         logits.append([8.0 if c == kind else 0.0 for c, _t in ft.LABELS])
                     return self.send({"embeddings": embs, "logits": logits})
+                if self.path == "/api/generate" and "SEVERAL separate photographs" in data.get("prompt", ""):
+                    fake.calls["album"] += 1
+                    return self.send({"response": json.dumps({"photos": album_photos or 1, "why": "fake"})})
                 if self.path == "/api/generate":
                     fake.calls["ollama"] += 1
                     return self.send({"response": json.dumps(ollama_answer or {"category": "photo",
@@ -103,9 +106,9 @@ def save(im: Image.Image, path: Path, date="2015:06:14 10:00:00", model="Cam") -
     im.save(path, "JPEG", quality=92, exif=exif.tobytes())
 
 
-def setup(tmp_path, monkeypatch, ollama=None):
+def setup(tmp_path, monkeypatch, ollama=None, album_photos=None):
     cfg, stack = make_cfg(tmp_path, monkeypatch)
-    fake = FakeServers(ollama)
+    fake = FakeServers(ollama, album_photos)
     cfg.tools = ToolsConfig(ml=MLTool(url=fake.url), ollama=OllamaTool(url=fake.url, model="fake-vl") if ollama
                             else OllamaTool())
     return cfg, stack, fake
@@ -426,3 +429,46 @@ def test_album_page_with_touching_prints_off_the_edge(tmp_path):
     assert ft.photo_regions(str(tmp_path / "one.jpg")) < 2
     picture(65, size=(2480, 3508)).save(tmp_path / "full.jpg", quality=92)
     assert ft.photo_regions(str(tmp_path / "full.jpg")) < 2
+
+
+def test_seams_find_prints_edge_to_edge_and_stacked(tmp_path):
+    """Seen 30 Nov: four prints filling an A4 page, and two prints stacked on the left of a page."""
+    grid = Image.new("RGB", (2480, 3508), (248, 248, 246))
+    for n, (x, y) in enumerate([(0, 0), (1240, 0), (0, 1754), (1240, 1754)]):
+        grid.paste(picture(70 + n, size=(1240, 1754)), (x, y))
+    grid.save(tmp_path / "grid.jpg", quality=92)
+    assert ft.album_count(str(tmp_path / "grid.jpg")) >= 2
+    stack = Image.new("RGB", (2480, 3508), (248, 248, 246))
+    stack.paste(picture(80, size=(1200, 1700)), (0, 0))
+    stack.paste(picture(81, size=(1200, 1700)), (0, 1700))
+    stack.save(tmp_path / "stack.jpg", quality=92)
+    assert ft.album_count(str(tmp_path / "stack.jpg")) >= 2
+    single = Image.new("RGB", (2480, 3508), (248, 248, 246))
+    single.paste(picture(82, size=(2000, 1500)), (200, 200))
+    single.save(tmp_path / "single.jpg", quality=92)
+    assert ft.album_count(str(tmp_path / "single.jpg")) < 2
+
+
+def test_orb_features_remembered(tmp_path):
+    detailed(90).save(tmp_path / "x.jpg", quality=92)
+    assert ft.orb_features(str(tmp_path / "x.jpg")) is ft.orb_features(str(tmp_path / "x.jpg"))
+
+
+@needs_exiftool
+def test_ollama_alone_can_call_an_album_page(tmp_path, monkeypatch):
+    """Either check finding 2+ photos is enough: here the shape check sees one picture, Ollama sees three."""
+    cfg, stack, fake = setup(tmp_path, monkeypatch, ollama={"category": "photo", "confidence": "high", "why": "x"},
+                             album_photos=3)
+    try:
+        img = stack / "sorted" / "images" / "a"
+        page = Image.new("RGB", (2480, 3508), (248, 248, 246))
+        page.paste(picture(91, size=(2000, 1500)), (200, 200))
+        save(page, img / "page.jpg", model="Perfection V600")
+        save(picture(92), img / "normal.jpg")                       # not page-shaped: Ollama isn't asked about it
+        run_phase2(cfg)
+        res = run_phase3(cfg, dry_run=True)
+        assert fake.calls["album"] == 1 and res["stats"]["would-review:album-page"] == 1
+        it = next(i for i in list_reviews(cfg, "dry")["items"] if i["kind"] == "album")
+        assert it["detail"]["ollama"] == 3 and it["detail"]["shape"] < 2 and it["detail"]["regions"] == 3
+    finally:
+        fake.close()

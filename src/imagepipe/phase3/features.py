@@ -10,9 +10,11 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 import warnings
+from collections import OrderedDict
 
 from PIL import Image, ImageOps
 
@@ -123,6 +125,32 @@ def ocr_words(path: str) -> int:
     return sum(1 for w in re.findall(r"[^\W_]{2,}", out))
 
 
+_ORB_CACHE: "OrderedDict[str, tuple]" = OrderedDict()
+_ORB_LOCK = threading.Lock()
+ORB_CACHE_SIZE = 3000  # images whose feature points are kept (a few hundred KB each)
+
+
+def orb_features(path: str) -> tuple:
+    """(points as an array, descriptors, (height, width)) of the 1024-px image, worked out once per image and
+    remembered - a photo is often in many crop checks."""
+    with _ORB_LOCK:
+        hit = _ORB_CACHE.get(path)
+        if hit is not None:
+            _ORB_CACHE.move_to_end(path)
+            return hit
+    import cv2
+    import numpy as np
+
+    g = np.array(load(path, 1024).convert("L"))
+    kps, des = cv2.ORB_create(2000).detectAndCompute(g, None)
+    out = (np.float32([k.pt for k in kps]) if kps else np.zeros((0, 2), np.float32), des, g.shape[:2])
+    with _ORB_LOCK:
+        _ORB_CACHE[path] = out
+        while len(_ORB_CACHE) > ORB_CACHE_SIZE:
+            _ORB_CACHE.popitem(last=False)
+    return out
+
+
 def crop_match(small_path: str, big_path: str) -> float:
     """How well one image fits inside the other (0-100), by feature matching (OpenCV ORB + homography)."""
     return crop_relation(small_path, big_path)[0]
@@ -137,32 +165,29 @@ def crop_relation(small_path: str, big_path: str) -> tuple[float, float | None]:
         import numpy as np
     except ImportError:
         return 0.0, None
-    a = np.array(load(small_path, 1024).convert("L"))
-    b = np.array(load(big_path, 1024).convert("L"))
-    orb = cv2.ORB_create(2000)
-    ka, da = orb.detectAndCompute(a, None)
-    kb, db = orb.detectAndCompute(b, None)
-    if da is None or db is None or len(ka) < 20 or len(kb) < 20:
+    pa, da, sa = orb_features(small_path)
+    pb, db, sb = orb_features(big_path)
+    if da is None or db is None or len(pa) < 20 or len(pb) < 20:
         return 0.0, None
     matches = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(da, db, k=2)
     good = [m for m, *rest in matches if rest and m.distance < 0.75 * rest[0].distance]
     if len(good) < 15:
         return 0.0, None
-    src = np.float32([ka[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-    dst = np.float32([kb[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    src = np.float32([pa[m.queryIdx] for m in good]).reshape(-1, 1, 2)
+    dst = np.float32([pb[m.trainIdx] for m in good]).reshape(-1, 1, 2)
     hmat, mask = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
     if mask is None or hmat is None:
         return 0.0, None
     inliers = int(mask.sum())
-    score = round(100.0 * min(1.0, inliers / max(40, min(len(ka), len(kb)) * 0.25)), 1)
-    h, w = a.shape[:2]
+    score = round(100.0 * min(1.0, inliers / max(40, min(len(pa), len(pb)) * 0.25)), 1)
+    h, w = sa
     corners = np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
     try:
         quad = cv2.perspectiveTransform(corners, hmat)
         area = abs(float(cv2.contourArea(quad)))
     except cv2.error:
         return score, None
-    big_area = float(b.shape[0] * b.shape[1])
+    big_area = float(sb[0] * sb[1])
     return score, (round(area / big_area, 3) if big_area else None)
 
 
@@ -226,6 +251,75 @@ def _blocky(c, cv2, np) -> bool:
         if min(dx, dy) > 0.12 * max(dx, dy, 1.0):  # more than ~7 degrees off level/upright
             return False
     return True
+
+
+def seam_pieces(path: str) -> int:
+    """How many prints a page scan splits into along straight seams - full-length lines where one print stops and the
+    next begins (prints edge to edge, or stacked in a line). Looked for inside the area that isn't empty paper."""
+    try:
+        import numpy as np
+    except ImportError:
+        return 1
+    im = np.array(load(path, 1024).convert("L")).astype(np.int16)
+    h, w = im.shape[:2]
+    light = float(np.percentile(im, 92))
+    y0, y1, x0, x1 = 0, h, 0, w
+    if light >= 170:  # empty paper showing: look only where the prints are
+        bg = float(np.median(im[im >= light - 15]))
+        ys, xs = np.nonzero(im < bg - 25)
+        if len(ys) > 0.03 * h * w:
+            y0, y1, x0, x1 = int(np.percentile(ys, 0.5)), int(np.percentile(ys, 99.5)) + 1, \
+                int(np.percentile(xs, 0.5)), int(np.percentile(xs, 99.5)) + 1
+    box = im[y0:y1, x0:x1]
+    bh, bw = box.shape[:2]
+    if bh < 100 or bw < 100:
+        return 1
+
+    def seams(a, length):  # positions along axis 1 where the image changes sharply on most of the length
+        diff = np.abs(a[:, 2:] - a[:, :-2]) > 30
+        frac = diff.mean(axis=0)
+        frac = np.maximum(frac, np.concatenate([frac[1:], [0]]))  # a seam can wobble by a pixel
+        found = []
+        size = a.shape[1]
+        for x in np.argsort(-frac):
+            if frac[x] < 0.3:
+                break
+            if not 0.2 * size <= x <= 0.8 * size or any(abs(x - f) < 0.15 * size for f in found):
+                continue
+            near = np.concatenate([frac[max(0, x - 40):max(0, x - 4)], frac[x + 5:x + 41]])
+            # a seam stands out from its neighbourhood: inside a photo, nearby columns change about as often
+            if frac[x] >= 0.8 or (len(near) and frac[x] >= 3.0 * float(np.median(near)) + 0.1):
+                found.append(int(x))
+        return len(found)
+
+    v = seams(box, bh)
+    hz = seams(box.T.copy(), bw)
+    return (v + 1) * (hz + 1)
+
+
+def album_count(path: str) -> int:
+    """Photos on a page scan by its shape: separate prints on light paper, touching prints (L/T outlines) and prints
+    split by straight seams - the highest count."""
+    return max(photo_regions(path), seam_pieces(path))
+
+
+ALBUM_PROMPT = (
+    "Look at this scanned image. Is it ONE single photograph, or a page (album page, collage, contact sheet) holding "
+    "SEVERAL separate photographs? Count the separate photographs; prints may touch each other, be rotated, or fill "
+    "the page. Answer only with JSON: {\"photos\": <number of separate photographs>, \"why\": \"<a few words>\"}")
+
+
+def ask_ollama_album(url: str, model: str, im: Image.Image) -> dict:
+    """{photos, why} - how many separate photographs a vision model on Ollama sees in a page scan."""
+    res = _post(f"{url.rstrip('/')}/api/generate", {
+        "model": model, "prompt": ALBUM_PROMPT, "images": [jpeg_b64(im)], "stream": False, "format": "json",
+        "options": {"temperature": 0}}, timeout=600)
+    try:
+        ans = json.loads(res.get("response") or "{}")
+        n = int(ans.get("photos") or 0)
+    except (ValueError, TypeError):
+        ans, n = {}, 0
+    return {"photos": max(0, n), "why": str(ans.get("why", ""))[:200]}
 
 
 # -- imagepipe-ml -------------------------------------------------------------------------------
