@@ -193,6 +193,11 @@ PHASE3 = [
     {"key": "min_free_gpu_mb", "type": "int", "label": "Free GPU memory needed (MB)", "default": 3000,
      "help": "Phase 3 won't start with less free memory on imagepipe-ml's GPU"},
     {"key": "use_ollama", "type": "bool", "label": "Ask Ollama about unsure images", "default": True},
+    {"key": "album_score", "type": "float", "label": "Album pages: also ask about camera photos scoring at least",
+     "default": 0.05,
+     "help": "Ollama is asked whether a photo is a page holding several photos when it has no camera in its EXIF "
+             "(scans) or the image model's album/collage score (0-100) reaches this. Lower catches more camera "
+             "photos of album pages but asks Ollama more often. Ollama's answer decides"},
     {"key": "ml_batch", "type": "int", "label": "Images per call to imagepipe-ml", "default": 32},
     {"key": "workers", "type": "int", "label": "Threads preparing images", "default": 6},
 ]

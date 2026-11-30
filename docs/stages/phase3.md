@@ -68,23 +68,30 @@ page-shaped scan is never kept over an ordinary photo in a crop pair - the photo
 never duplicates of each other. Within a batch the biggest photos are checked
 first, so a smaller copy finds its original.
 
-**Album pages** (#93) - a big, page-shaped scan (A4, Letter, 8x10 or 4:3, long
-edge 2,400 px or more) holding two or more photos - aren't
-compared with other photos as duplicates or crops, and nothing is compared with
-them. Each goes to review as **Album page?**: **Yes** keeps it and flags it
-`album-page` (for splitting, e.g. with ScanSplitter, later); **Not an album page**
-keeps it as an ordinary photo and it isn't asked again.
+**Album pages** (#93) - a scan holding two or more photos - aren't compared with
+other photos as duplicates or crops, and nothing is compared with them. Each goes
+to review as **Album page?**: **Yes** keeps it and flags it `album-page` (for
+splitting, e.g. with ScanSplitter, later); **Not an album page** keeps it as an
+ordinary photo and it isn't asked again.
 
-Each page-shaped scan gets two checks, and **either one** finding two or more photos
-makes it an album page (the card shows both):
+Which photos are looked at, and who decides (0.9.5, from a test on 2,500 of your
+photos on 30 Nov):
 
-- **Shape** - prints on light paper (touching prints in an L, T or stepped outline
-  count as several; prints may run off the page edge), and straight **seams**: lines
-  running right across where one print stops and the next begins (prints edge to
-  edge, or stacked in a line).
-- **Ollama** (when set up) is asked how many separate photographs the scan holds.
-
-A false alarm costs one click; a missed album page could be compared as a crop.
+- **Looked at**: every photo with **no camera in its EXIF** - scans; scanners,
+  printer-scanners (Epson WorkForce, HP PSC, Canon PIXMA ...) and photo-lab film
+  scanners (Noritsu, Fuji Frontier) count as no camera - and camera photos whose
+  image-model **album score** (how much it looks like "a scanned page holding
+  several separate photographs", "a collage of several different photos" or "a
+  photo album page with several photo prints on it", 0-100) reaches **Album pages:
+  also ask about camera photos scoring at least** (`album_score`, 0.05). That
+  catches phone photos of album pages. In the test this found 50 of the 55 pages
+  Ollama recognised, with about 44 % of photos asked.
+- **Ollama decides**: it is asked how many separate photographs the image holds;
+  2 or more = album page. The **shape check** (prints on light paper, straight
+  seams between prints) only decides when Ollama isn't set up or doesn't answer -
+  on its own it flags about 1 photo in 5 and misses about 1 album page in 3.
+- The card shows Ollama's answer, the shape check, what decided it, and for camera
+  photos the camera and album score.
 
 **Small photos** (long edge below phase 2's `low_res_pixels`) with no bigger match
 move to `excluded/09-small-no-match` (review if they carry your work). They stay

@@ -127,3 +127,6 @@ written. Each shows why and exiftool's message, and the options **Exclude**,
 **Use an .xmp sidecar and continue** and **Retry**, each with **Do this**.
 "Similar" means the same file type and cause. These move files, so they wait
 while a job is running. See [Phase 2](stages/phase2.md#write-failures).
+
+Something not working - for example *Failed to fetch* after an update? See
+[Troubleshooting](troubleshooting.md).

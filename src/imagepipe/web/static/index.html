@@ -628,7 +628,9 @@ async function loadReviews(off) {
     const facts = it.kind === "classify" ? `${esc(d.class)} - ${d.confidence}% sure<div class="muted">${esc(d.how || "")}</div>`
       : it.kind === "small" ? `long edge ${d.long_edge}px${d.human_work ? " - has your work" : ""}`
       : it.kind === "album" ? `${d.regions} photos on one ${esc(d.size || "")} scan - it isn't compared with other photos as a duplicate` +
-        `<div class="muted">shape check: ${d.shape ?? "?"}${d.ollama !== undefined ? ` - Ollama: ${d.ollama}${d.ollama_why ? " (" + esc(d.ollama_why) + ")" : ""}` : d.ollama_error ? " - Ollama not reachable" : ""}</div>`
+        `<div class="muted">${d.ollama !== undefined ? `Ollama: ${d.ollama}${d.ollama_why ? " (" + esc(d.ollama_why) + ")" : ""} - ` : d.ollama_error ? "Ollama not reachable - " : ""}` +
+        `shape check: ${d.shape ?? "?"}${d.decided_by ? ` - decided by ${esc(d.decided_by)}` : ""}` +
+        `${d.camera ? ` - taken with ${esc(d.camera)}, album score ${d.album_score}` : ""}</div>`
       : `image model ${d.emb}% / hash ${d.hash}%${d.crop !== undefined ? ` / crop match ${d.crop}%` : ""}` +
         (d.why_keep ? `<div class="muted">Kept copy chosen because it ${d.why_keep === "shows more of the scene" ? "shows more of the scene" : "is " + esc(d.why_keep)}` +
           `${d.fewer_pixels ? " - note: it has fewer pixels than the other" : ""}</div>` : "");
@@ -714,6 +716,7 @@ function inputFor(f, val, path) {
   switch (f.type) {
     case "bool": return `<input type="checkbox" id="${id}" data-path="${esc(path.join("."))}" data-type="bool" ${v ? "checked" : ""}>`;
     case "int": return `<input type="number" id="${id}" data-path="${esc(path.join("."))}" data-type="int" value="${esc(v ?? "")}" style="width:140px">`;
+    case "float": return `<input type="number" step="any" id="${id}" data-path="${esc(path.join("."))}" data-type="float" value="${esc(v ?? "")}" style="width:140px">`;
     case "choice": return `<select data-path="${esc(path.join("."))}" data-type="choice">${f.choices.map(c => `<option ${c === v ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>`;
     case "multi": return f.choices.map(c => `<label class="inline"><input type="checkbox" data-path="${esc(path.join("."))}" data-type="multi" value="${esc(c)}" ${(v || []).includes(c) ? "checked" : ""}> ${esc(c)}</label>`).join("");
     case "secret": return `<input type="password" autocomplete="new-password" data-path="${esc(path.join("."))}" data-type="secret" value="${esc(v ?? "")}">`;
@@ -838,6 +841,7 @@ function readValue(el) {
   const t = el.dataset.type;
   if (t === "bool") return el.checked;
   if (t === "int") return el.value === "" ? undefined : parseInt(el.value, 10);
+  if (t === "float") return el.value === "" ? undefined : parseFloat(el.value);
   if (t === "list") return el.value.split("\n").map(s => s.trim()).filter(Boolean);
   return el.value.trim();
 }
