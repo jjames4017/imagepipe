@@ -91,6 +91,25 @@ DONE_STATUS = {"accept": "accepted", "swap": "swapped", "reject": "rejected", "d
 KEEP_ONLY = ("reject", "ignore")  # choices that move nothing
 
 
+def endpoint_key(proposal: str | None) -> str:
+    from imagepipe import endpoints
+
+    return endpoints.proposal_key(proposal or "")
+
+
+def choice_valid(cfg, rv, choice: str) -> bool:
+    """Is `choice` allowed for this card? 'move:<endpoint>' on "Not a photo?" cards: an endpoint in the Move to
+    list (Settings > Endpoints), or the one ImagePipe proposed (#119)."""
+    if choice.startswith("move:"):
+        if rv["kind"] != "classify":
+            return False
+        from imagepipe import endpoints
+
+        key = choice[5:]
+        return key in {e.key for e in endpoints.move_list(cfg)} or key == endpoints.proposal_key(rv["proposal"] or "")
+    return choice in CHOICES.get(rv["kind"], ())
+
+
 class ServiceGone(Exception):
     """Ollama or imagepipe-ml stayed down longer than phase3.service_wait_minutes (#115): the run stops cleanly."""
 
@@ -946,12 +965,16 @@ def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0,
                 continue
             rv = it["rows"][0]
             out.append({"type": "card", "id": rv["id"], "kind": rv["kind"], "proposal": rv["proposal"],
+                        "proposal_key": endpoint_key(rv["proposal"]) if rv["kind"] == "classify" else None,
                         "auto": bool(rv["auto"]), "dry": bool(rv["dry"]), "status": rv["status"], "batch": rv["batch"],
                         "choice": rv["choice"], "decided_at": rv["decided_at"], "note": rv["note"],
                         "date_pick": json.loads(rv["date_pick"] or "null"),
                         "detail": json.loads(rv["detail"] or "{}"),
                         "file": _file(m.db, rv["file_id"]), "other": _file(m.db, rv["other_id"])})
-        return {"total": len(items), "items": out}
+        from imagepipe import endpoints
+
+        move = [{"key": e.key, "label": e.label} for e in endpoints.move_list(cfg)] if cfg.triage is not None else []
+        return {"total": len(items), "items": out, "move_list": move}
     finally:
         m.close()
 
@@ -972,7 +995,7 @@ def apply_review(p: Phase3, rv, action: str) -> str:
     """Do what was chosen for one pending review card (not 'scansplitter' - those go out per batch, see albums -
     and not 'group' - see decisions). Raises ValueError when it can't be done and nothing was changed; Stale when it
     can never be done (the card is closed then, with the reason)."""
-    if action not in CHOICES.get(rv["kind"], ()):
+    if not choice_valid(p.cfg, rv, action):
         raise ValueError(f"'{action}' isn't a choice for a {rv['kind']} card")
     if action in ("scansplitter", "group"):
         raise ValueError("album pages for ScanSplitter and group cards are done with the batch")
@@ -986,6 +1009,19 @@ def apply_review(p: Phase3, rv, action: str) -> str:
     if gone:
         raise Stale("the photo was already moved by another card")
     msg = "kept where it is"
+    if action.startswith("move:"):  # Move to [endpoint] (#119)
+        from imagepipe import endpoints
+
+        key = action[5:]
+        if key == f"sorted/{f['category'] or 'images'}":
+            msg = "kept where it is (its own category)"
+        else:
+            d, reason = endpoints.path_of(p.cfg, key)
+            p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='album-page'", (f["id"],))
+            p.exclude(f, reason, f"moved to {key} on the Review tab", dest_dir=d)
+            msg = f"moved to {key}"
+        close_review(p, rv, "accept")
+        return msg
     if action == "corrupt":  # the whole file is corrupt (#106)
         p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='album-page'", (f["id"],))
         p.exclude(f, "10-corrupt", "marked corrupt on the Review tab")

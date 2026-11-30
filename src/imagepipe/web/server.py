@@ -342,6 +342,26 @@ class App:
     def raw_config(self) -> str:
         return self.config_path.read_text(encoding="utf-8") if self.config_path.is_file() else ""
 
+    def schema(self) -> list:
+        """The settings form, with the Endpoints choices filled from the categories and folders (#119)."""
+        import copy
+
+        from imagepipe import endpoints
+
+        out = copy.deepcopy(SCHEMA)
+        try:
+            cfg = self.cfg()
+        except Exception:  # noqa: BLE001 - a config that doesn't load: the form still opens
+            return out
+        if cfg.triage is None:
+            return out
+        for sec in out:
+            if sec["section"] == "endpoints":
+                f = sec["fields"][0]
+                f["choices"] = [e.key for e in endpoints.all_endpoints(cfg)]
+                f["default"] = endpoints.default_move_list(cfg)
+        return out
+
     def save_config_text(self, text: str) -> dict:
         try:
             data = yaml.safe_load(text)
@@ -712,7 +732,7 @@ def make_handler(app: App):
                 elif url.path == "/api/meta":
                     self._json(app.meta())
                 elif url.path == "/api/schema":
-                    self._json(SCHEMA)
+                    self._json(app.schema())
                 elif url.path == "/api/config":
                     self._json({"data": app.config_data(), "raw": app.raw_config()})
                 elif url.path == "/api/job":
@@ -753,7 +773,7 @@ def make_handler(app: App):
                     self._json(status(app.cfg(), q.get("scope") or "", q.get("batch") or "", q.get("field") or "",
                                       int(q.get("page_size") or 25)))
                 elif url.path == "/api/thumb":
-                    body = app.thumb(int(q.get("file_id") or 0), 1080 if q.get("size") == "1080" else 360)
+                    body = app.thumb(int(q.get("file_id") or 0), {"1080": 1080, "2048": 2048}.get(q.get("size") or "", 360))
                     if body is None:
                         return self._json({"error": "no picture"}, HTTPStatus.NOT_FOUND)
                     self.send_response(HTTPStatus.OK)

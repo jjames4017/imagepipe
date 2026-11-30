@@ -237,6 +237,13 @@ SCHEMA = [
      "help": "Where each outside tool is. Saved in imagepipe.yml (passwords and keys too). Test checks a tool "
              "from this container, using what is typed in the form, saved or not."},
     {"section": "triage", "label": "Triage", "optional": True, "fields": TRIAGE},
+    {"section": "endpoints", "label": "Endpoints", "optional": True, "fields": [
+        {"key": "move_list", "type": "multi", "label": "Show in the Review tab's Move to list", "choices": [],
+         "default": [],
+         "help": "Every place a file can end up: each sorted category (and the pipeline it feeds), excluded folder and "
+                 "quarantine folder. Ticked ones are offered in the Review tab's Move to list. A category you add later "
+                 "is listed here unticked. Without this section the starting set is used"}],
+     "help": "Destinations offered on the Review tab (#119). The list is filled from your categories and folders"},
     {"section": "phase3", "label": "Phase 3", "optional": True, "fields": PHASE3,
      "help": "Classify, similar duplicates and RAW working copies. Uses imagepipe-ml and Ollama (External tools)."},
     {"section": "photoprism_export", "label": "PhotoPrism export", "optional": True, "fields": PPEXPORT,
