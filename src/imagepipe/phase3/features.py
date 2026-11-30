@@ -333,6 +333,48 @@ def ask_ollama_album(url: str, model: str, im: Image.Image) -> dict:
     return {"photos": max(0, n), "why": str(ans.get("why", ""))[:200]}
 
 
+BOXES_PROMPT = (
+    "This is a scan of a photo album page. Find every separate photograph (photo print) on it, including prints that "
+    "touch each other or run off the edge of the page. Ignore the page background, captions and stickers. Answer in "
+    "JSON only: {\"photos\": [{\"bbox_2d\": [x1, y1, x2, y2]}, ...]} with coordinates from 0 to 1000 relative to "
+    "the image width and height.")
+
+
+def parse_boxes(text: str, size: tuple[int, int]) -> list[list[float]] | None:
+    """Boxes (x1, y1, x2, y2 on a 0-1000 scale) from a vision model's answer; None if it can't be read. Coordinates
+    given in pixels of the image sent (some models do) are scaled to 0-1000."""
+    try:
+        boxes = [p.get("bbox_2d") for p in json.loads(text).get("photos", []) if isinstance(p, dict)]
+    except (ValueError, AttributeError):
+        found = re.findall(r"\[\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\]", text or "")
+        if not found:
+            return None
+        boxes = [list(m) for m in found]
+    try:
+        boxes = [[float(v) for v in b] for b in boxes if b and len(b) == 4]
+    except (TypeError, ValueError):
+        return None
+    if boxes and max(max(b) for b in boxes) > 1000:
+        w, h = size
+        boxes = [[b[0] / w * 1000, b[1] / h * 1000, b[2] / w * 1000, b[3] / h * 1000] for b in boxes]
+    out = []
+    for x1, y1, x2, y2 in boxes:
+        x1, x2 = sorted((max(0.0, min(1000.0, x1)), max(0.0, min(1000.0, x2))))
+        y1, y2 = sorted((max(0.0, min(1000.0, y1)), max(0.0, min(1000.0, y2))))
+        if (x2 - x1) >= 20 and (y2 - y1) >= 20:  # at least 2% of the page each way
+            out.append([x1, y1, x2, y2])
+    return out
+
+
+def ask_ollama_boxes(url: str, model: str, im: Image.Image) -> list[list[float]] | None:
+    """Where each photograph on a page scan is (#109): [[x1, y1, x2, y2], ...] on a 0-1000 scale, or None if the
+    answer couldn't be read."""
+    res = _post(f"{url.rstrip('/')}/api/generate", {
+        "model": model, "prompt": BOXES_PROMPT, "images": [jpeg_b64(im)], "stream": False, "format": "json",
+        "options": {"temperature": 0}}, timeout=600)
+    return parse_boxes(res.get("response") or "", im.size)
+
+
 # -- imagepipe-ml -------------------------------------------------------------------------------
 class MLError(Exception):
     pass

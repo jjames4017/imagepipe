@@ -74,17 +74,22 @@ first, so a smaller copy finds its original.
 
 **Album pages** (#93) - a scan holding two or more photos - aren't compared with
 other photos as duplicates or crops, and nothing is compared with them. Each goes
-to review as **Album page?** with three choices (0.9.6):
+to review as **Album page?** with these choices:
 
 - **ScanSplitter** - sent to ScanSplitter when the batch is processed, into one
   project per batch (*ImagePipe album pages &lt;batch&gt;*) with the ScanSplitter
-  settings from Settings → External tools. With **Approval: auto**, a page where
-  ScanSplitter found photos and raised no check is approved straight away; the rest
-  wait for you in ScanSplitter. The page waits meanwhile (status `splitting`). See
-  [Split photos](#split-photos-from-album-pages).
+  settings from Settings → External tools. **With Ollama set up (0.9.7, #109)**,
+  Ollama is asked where each photo on the page is (ScanSplitter often sees prints
+  that touch as one photo) and its boxes **replace** ScanSplitter's; such a page is
+  never approved automatically - it waits for you to check (and fix) the boxes in
+  ScanSplitter. Without Ollama, **Approval: auto** approves a page where ScanSplitter
+  found photos and raised no check; the rest wait for you. The page waits meanwhile
+  (status `splitting`). See [Split photos](#split-photos-from-album-pages).
 - **Document** - moves to `sorted/documents` (for Paperless).
 - **Ignore** - stays one photo, carries on to the library, and is never asked
   about as an album page again (flag `not-album-page`).
+- **Corrupt** - the whole file is corrupt (see below). If only one photo on the
+  page is damaged, use ScanSplitter and leave that photo out there.
 
 Which photos are looked at, and who decides (0.9.5, from a test on 2,500 of your
 photos on 30 Nov):
@@ -131,10 +136,31 @@ repeat that work.
 
 **A real run** applies the automatic decisions; the rest wait on the Review tab
 (*waiting for you*) and never hold a batch up. There, **Accept** does what was
-proposed and **Reject** keeps the photo where it is (for a duplicate or crop: keeps
-both). Duplicates and crops also have **Keep the other one instead**: the copy shown
-as "would move" is kept, and the other one's metadata is merged into it before it
-moves to `08-size-dup`. Every button has a **?** saying what it will do.
+proposed and **Reject** keeps the photo where it is. Every button has a **?**
+saying what it will do. Click a picture to see it about three times bigger.
+
+- **Duplicates and crops (0.9.7, #107)** show **Image 1** and **Image 2**; the one
+  ImagePipe recommends keeping is marked *recommended*, with the reason. Buttons:
+  **Keep image 1**, **Keep image 2** (the other one's metadata is merged into the
+  kept one and it moves to `08-size-dup`), **Keep both** (not a duplicate). Once
+  chosen, the kept picture is outlined and tagged **KEEP**, the other dimmed and
+  tagged **MOVES to 08-size-dup**.
+- **Groups (#108)** - duplicate and crop cards that share photos and link **three
+  or more** photos are shown as **one group card** with every picture. Each picture
+  has **Keep this one / Move this one** and **Keep only this one**; at least one
+  is always kept. Processing merges every moved picture into the recommended kept
+  one (or the first kept one) and moves it to `08-size-dup`. One choice per group,
+  so chains of copies can't clash. Pairs stay ordinary cards.
+- **Corrupt (#106)** on every card: the whole file moves to
+  `sorted/excluded/10-corrupt` (on a duplicate or crop card: image 1).
+- **Every card without a choice on the page at once (#105)**: the bar's list gives
+  them the **recommended choice** (Accept for screenshots, documents, small photos,
+  duplicates and crops - keeping the recommended image; ScanSplitter for album
+  pages; the recommended photo only for a group), **move nothing** (keep / keep
+  both / ignore), **ScanSplitter**, **Document** or **Corrupt**, where that card has
+  it. Cards already chosen are left alone; any card can still be changed. The
+  Conflicts tab has the same control (the recommended value, or any option on the
+  page).
 
 **Choices are saved, then processed per batch (0.9.6).** Clicking a button only
 *chooses* it (click it again to clear it); the card's border turns dashed until the
@@ -148,12 +174,18 @@ without a choice.
 **Process batch** saves the page, then refuses - and does nothing - while any card
 in the batch has no choice (it lists the pages to look at, each a link) or while
 two choices clash: a photo moved by two cards, or moved by one and kept as the
-better copy by another. Otherwise it runs as a job (progress and log on the Run
-tab; report `<reports_dir>/decisions/process-reviews-<batch>-<time>.csv`): photos
-move as chosen, duplicates are merged into the kept copy, then album pages for
-ScanSplitter are sent last. A card that can't be done (e.g. its photo was moved
-meanwhile) keeps its choice, stays waiting, and is listed in the report. The
-Conflicts tab works the same way.
+better copy by another; each card in the message has a link to its page. Otherwise
+it runs as a job (progress and log on the Run tab; report
+`<reports_dir>/decisions/process-reviews-<batch>-<time>.csv`): photos move as chosen,
+duplicates are merged into the kept copy, then album pages for ScanSplitter are sent
+last, with their own progress line (pages, rate and ETA).
+
+A card with **nothing left to do** - you chose keep / keep both / ignore and another
+card has already moved its photo - is closed as done (0.9.7, #111). A card whose
+choice **can never be done** any more (the photo, or the copy to keep, was moved
+meanwhile) is **closed** with the reason, shown on the card under *decided* and in
+the report. A card that fails for another reason keeps its choice and stays waiting.
+The Conflicts tab works the same way.
 
 ## Split photos from album pages
 
@@ -185,11 +217,18 @@ the start of every phase 2 run) exports every album page approved in ScanSplitte
 | `imagepipe phase3 run [--count N \| --all \| --batch NAME]` | Decide and apply the automatic decisions | **Yes** |
 | `imagepipe phase3 process --scope reviews\|conflicts [--batch NAME] [--field date\|gps\|write]` | Do the saved choices (refused while any card has none) | **Yes** |
 | `imagepipe phase3 fetch-albums` | Export album pages approved in ScanSplitter | **Yes** |
+| `imagepipe phase2 tidy-excluded-names [--dry-run]` | Rename excluded `<ID>_<ID>.<ext>` files to `<ID>.<ext>` (#110) | **Yes** |
 | `imagepipe phase3 status` | Batches done, reviews waiting | No |
 
 Run tab: **Phase 3** - *Phase 3 (dry run)* and *Phase 3 - moves files* (asks first),
 with Batch and Number of batches. Live progress, Pause and Stop as for any job;
 one notification at the end.
+
+**Whole job (0.9.7, #102):** a run of more than one batch first prints an estimate
+for planning - batches, photos, and from the last run's speed roughly how long and
+when it should finish - then shows a **Whole job** progress line (photos across all
+batches, rate and ETA) beside each batch's own lines. Phase 2 runs of several
+batches do the same. The speed is remembered in the manifest for next time.
 
 **GPU check:** each run first asks imagepipe-ml how much GPU memory is free and
 won't start below **Free GPU memory needed** (`min_free_gpu_mb`). Check with

@@ -482,6 +482,15 @@ def cmd_phase2_recheck(cfg, args) -> int:
     return 0
 
 
+def cmd_phase2_tidy_names(cfg, args) -> int:
+    from imagepipe.phase2.run import tidy_excluded_names
+
+    if cfg.triage is not None:
+        _triage_cfg(cfg)
+    tidy_excluded_names(cfg, dry_run=args.dry_run)
+    return 0
+
+
 def cmd_layered_find(cfg, args) -> int:
     from imagepipe import layered
 
@@ -653,6 +662,11 @@ def build_parser() -> argparse.ArgumentParser:
                                 "copies that differ go back to where they came from")
     prp.add_argument("--dry-run", action="store_true", help="list what would move back; move nothing")
     prp.set_defaults(func=cmd_phase2_recheck)
+    ptn = p2sub.add_parser("tidy-excluded-names",
+                           help="rename excluded files named <ID>_<ID>.<ext> to <ID>.<ext> (#110), with the manifest "
+                                "and excluded.csv")
+    ptn.add_argument("--dry-run", action="store_true", help="list what would be renamed; rename nothing")
+    ptn.set_defaults(func=cmd_phase2_tidy_names)
 
     p3 = sub.add_parser("phase3", help="stage 5 (classify), stage 6 (similar duplicates), RAW working copies")
     p3sub = p3.add_subparsers(dest="phase3_cmd", required=True)

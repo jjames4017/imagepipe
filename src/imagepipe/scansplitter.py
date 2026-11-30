@@ -1,9 +1,9 @@
 """A small client for ScanSplitter's Projects API (0.8+), used by the triage PDF check.
 
-Only these calls are used: create a project, upload a PDF into it (one scan per page,
-photo detection runs on each), read the project, approve a scan, export one scan (a
-background job whose zip is downloaded), delete a scan or a project. ScanSplitter's own
-Deliver is never used.
+Only these calls are used: create a project, upload a PDF or an image into it (one scan per
+page, photo detection runs on each), read the project, read a scan's page image, set a scan's
+photo boxes, approve a scan, export one scan (a background job whose zip is downloaded), delete
+a scan or a project. ScanSplitter's own Deliver is never used.
 """
 
 from __future__ import annotations
@@ -102,6 +102,17 @@ class ScanSplitter:
     def detect_pending(self, pid: str) -> None:
         self._call("POST", f"/api/projects/{pid}/detect-pending")
 
+    def scan_image(self, pid: str, sid: str) -> bytes:
+        """The scan's page image as ScanSplitter holds it (its boxes are in this image's pixels)."""
+        return self._call("GET", f"/api/projects/{pid}/scans/{sid}/image", raw=True, headers={"Accept": "*/*"})
+
+    def set_boxes(self, pid: str, sid: str, boxes: list[dict], revision=None) -> dict:
+        """Replace a scan's photo boxes (#109). revision: the scan's revision as read, if it has one."""
+        body: dict = {"boxes": boxes}
+        if revision is not None:
+            body["revision"] = revision
+        return self._call("PATCH", f"/api/projects/{pid}/scans/{sid}", body)
+
     def approve(self, pid: str, sid: str) -> dict:
         return self._call("PATCH", f"/api/projects/{pid}/scans/{sid}", {"status": "approved"})
 
@@ -161,6 +172,22 @@ class ScanSplitter:
 
 def box_area(box: dict) -> float:
     return max(0.0, float(box.get("width", 0))) * max(0.0, float(box.get("height", 0)))
+
+
+def boxes_from(norm: list[list[float]], scan: dict, template: dict | None = None) -> list[dict]:
+    """ScanSplitter boxes (in the scan's pixels) from 0-1000 boxes. Keys a box ScanSplitter made has beyond the
+    position (rotation and the like) are copied from `template` with their neutral values."""
+    w, h = float(scan.get("width") or 0), float(scan.get("height") or 0)
+    extra = {}
+    for k, v in (template or {}).items():
+        if k in ("id", "x", "y", "width", "height"):
+            continue
+        extra[k] = 0 if isinstance(v, (int, float)) and not isinstance(v, bool) else v
+    out = []
+    for n, (x1, y1, x2, y2) in enumerate(norm, 1):
+        out.append({**extra, "id": f"ip{n}", "x": round(x1 / 1000 * w), "y": round(y1 / 1000 * h),
+                    "width": round((x2 - x1) / 1000 * w), "height": round((y2 - y1) / 1000 * h)})
+    return out
 
 
 def coverage(scan: dict) -> float:
