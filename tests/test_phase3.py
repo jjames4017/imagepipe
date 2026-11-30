@@ -25,6 +25,7 @@ from tests.test_phase2 import exif_set, make_cfg
 needs_exiftool = pytest.mark.skipif(shutil.which("exiftool") is None, reason="exiftool not installed")
 
 # the fake image model reads the colour of a marker square in the top-left corner
+ALBUM_MARK = (200, 40, 200)  # a picture whose corner pixel is this colour scores high on the album labels
 MARK = {(255, 0, 0): "screenshot", (0, 0, 255): "document", (0, 255, 0): "meme"}
 
 
@@ -68,7 +69,9 @@ class FakeServers:
                         kind = next((v for k, v in MARK.items() if all(abs(a - c) < 60 for a, c in zip(px, k))),
                                     "photo")
                         embs.append(fake_vec(im))
-                        logits.append([8.0 if c == kind else 0.0 for c, _t in ft.LABELS])
+                        album = 6.0 if all(abs(a - c) < 40 for a, c in zip(px, ALBUM_MARK)) else -12.0
+                        logits.append([8.0 if c == kind else 0.0 for c, _t in ft.LABELS] +
+                                      [album] * len(ft.ALBUM_LABELS))
                     return self.send({"embeddings": embs, "logits": logits})
                 if self.path == "/api/generate" and "SEVERAL separate photographs" in data.get("prompt", ""):
                     fake.calls["album"] += 1
@@ -238,7 +241,7 @@ def test_ml_server_handler():
         ml = ft.ML(f"http://127.0.0.1:{srv.server_address[1]}")
         assert ml.health()["model"] == "stub"
         embs, logits = ml.embed([ft.jpeg_b64(picture(1, size=(64, 48)))])
-        assert embs == [[1.0, 0.0, 0.0]] and len(logits[0]) == len(ft.LABELS)
+        assert embs == [[1.0, 0.0, 0.0]] and len(logits[0]) == len(ft.LABELS) + len(ft.ALBUM_LABELS)
     finally:
         srv.shutdown()
 
@@ -470,5 +473,39 @@ def test_ollama_alone_can_call_an_album_page(tmp_path, monkeypatch):
         assert fake.calls["album"] == 1 and res["stats"]["would-review:album-page"] == 1
         it = next(i for i in list_reviews(cfg, "dry")["items"] if i["kind"] == "album")
         assert it["detail"]["ollama"] == 3 and it["detail"]["shape"] < 2 and it["detail"]["regions"] == 3
+    finally:
+        fake.close()
+
+
+def test_more_scanners_recognised():
+    """Printer-scanners and photo-lab scanners found in the library on 30 Nov."""
+    for make, model in [("SEIKO EPSON CORP.", "WF-3820 Series"), ("SEIKO EPSON CORP.", "Stylus Office TX600FW"),
+                        ("HP", "HP psc1400"), ("Canon", "MP280 series"), ("Canon", "Canon MG2200 series"),
+                        ("Copyright CANON ELECTRONICS INC.", "Canon DR-7580 TWAIN"), ("", "Lexmark 3400 Series"),
+                        ("NORITSU KOKI", "QSS-29_31"), ("FUJI PHOTO FILM CO., LTD.", "SP-3000")]:
+        assert ft.is_scanner(make, model), (make, model)
+    for make, model in [("HP", "Photosmart M407"), ("Canon", "Canon EOS R10"), ("Xiaomi", "Mi 9T Pro"),
+                        ("Canon", "Canon PowerShot SX60 HS"), ("SONY", "DSC-T70")]:
+        assert not ft.is_scanner(make, model), (make, model)
+
+
+@needs_exiftool
+def test_who_gets_the_album_question_and_ollama_decides(tmp_path, monkeypatch):
+    """Scans (no camera / a scanner) and camera photos with a high album score are asked; Ollama's answer decides,
+    even over the shape check."""
+    cfg, stack, fake = setup(tmp_path, monkeypatch, ollama={"category": "photo", "confidence": "high", "why": "x"},
+                             album_photos=1)
+    try:
+        img = stack / "sorted" / "images" / "q"
+        save(picture(101), img / "camera.jpg", model="Canon EOS 40D")                     # camera, low score: not asked
+        save(picture(102, mark=ALBUM_MARK), img / "phone.jpg", model="Mi 9T Pro")          # camera, high score: asked
+        grid = Image.new("RGB", (2480, 3508), (248, 248, 246))
+        for n, (x, y) in enumerate([(0, 0), (1240, 0), (0, 1754), (1240, 1754)]):
+            grid.paste(picture(110 + n, size=(1240, 1754)), (x, y))
+        save(grid, img / "scan.jpg", model="WF-3820 Series")                              # scanner: asked
+        run_phase2(cfg)
+        res = run_phase3(cfg, dry_run=True)
+        assert fake.calls["album"] == 2, fake.calls
+        assert not res["stats"].get("would-review:album-page")        # Ollama said 1 for both: not album pages
     finally:
         fake.close()

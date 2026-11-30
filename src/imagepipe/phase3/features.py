@@ -34,6 +34,13 @@ LABELS = [
     ("document", "an identity card, passport or driver licence"),
 ]
 CLASSES = ("photo", "screenshot", "meme", "document")
+# Scored alongside LABELS (SigLIP scores each label on its own, so these don't change the class scores): a photo
+# whose best album score reaches phase3.album_score is asked of Ollama even if a camera took it.
+ALBUM_LABELS = [
+    "a scanned page holding several separate photographs",
+    "a collage of several different photos",
+    "a photo album page with several photo prints on it",
+]
 
 # common phone/computer screen sizes (either way round)
 SCREEN_SIZES = {(w, h) for a, b in [
@@ -47,7 +54,11 @@ SCANNER = re.compile(
     r"scan|perfection|expression \d|epson (gt|ds|es|ff|v\d)|\bgt-\d|canoscan|lide|scanjet|scansnap|fi-\d|"
     r"plustek|opticfilm|opticbook|microtek|avision|visioneer|brother (ads|mfc|dcp)|\bmfc-|\bdcp-|"
     r"officejet|deskjet|envy|laserjet|pixma|imageclass|imagerunner|workforce|ecotank|xerox|kodak (i|s)\d|"
-    r"doxie|fujitsu fi|panasonic kv|reflecta|pacific image|wolverine|kodak scanza|magicscan|film ?scanner",
+    r"doxie|fujitsu fi|panasonic kv|reflecta|pacific image|wolverine|kodak scanza|magicscan|film ?scanner|"
+    # printer-scanners and photo-lab scanners seen in the library (30 Nov): Epson WorkForce/Stylus Office,
+    # HP PSC, Canon PIXMA (MP/MG/MX/TS) and imageFORMULA (DR-), Lexmark, Noritsu and Fuji Frontier minilabs
+    r"\bwf-\d|stylus office|\btx\d{3}|\bpsc ?\d|\b(mp|mg|mx|ts)\d{3}|\bdr-\d|lexmark|noritsu|"
+    r"fuji photo film.*\bsp-\d|\bqss-\d",
     re.I)
 
 
@@ -352,14 +363,24 @@ class ML:
             raise MLError(f"can't reach imagepipe-ml at {self.url}: {exc}") from exc
 
     def embed(self, images_b64: list[str]) -> tuple[list, list]:
-        res = _post(f"{self.url}/embed", {"images": images_b64, "labels": [t for _c, t in LABELS]})
-        return res["embeddings"], res.get("logits") or [[0.0] * len(LABELS)] * len(images_b64)
+        """(fingerprints, logits) - logits for LABELS followed by ALBUM_LABELS."""
+        res = _post(f"{self.url}/embed", {"images": images_b64, "labels": [t for _c, t in LABELS] + ALBUM_LABELS})
+        return res["embeddings"], res.get("logits") or [[0.0] * (len(LABELS) + len(ALBUM_LABELS))] * len(images_b64)
+
+
+def album_score(logits: list[float]) -> float:
+    """0-100: the best of the ALBUM_LABELS on its own (sigmoid), from the logits embed() returns."""
+    import math
+
+    tail = logits[len(LABELS):len(LABELS) + len(ALBUM_LABELS)]
+    return max((100.0 / (1.0 + math.exp(-x)) for x in tail), default=0.0)
 
 
 def class_scores(logits: list[float]) -> dict[str, float]:
     """The image model's logits for LABELS -> % per class (softmax, shares added per class)."""
     import math
 
+    logits = logits[:len(LABELS)]
     m = max(logits)
     exps = [math.exp(x - m) for x in logits]
     total = sum(exps) or 1.0

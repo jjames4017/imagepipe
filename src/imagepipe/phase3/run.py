@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS p3_files (
     cls_conf  REAL,
     cls_how   TEXT,          -- what decided it
     ocr_words INTEGER,
+    album     REAL,          -- image model's album-page / collage score (0-100)
     updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS reviews (
@@ -99,6 +100,8 @@ class Phase3(Phase2):
         have = {r[1] for r in self.m.db.execute("PRAGMA table_info(files)")}
         if "derived_from" not in have:  # a RAW working copy points at its RAW
             self.m.db.execute("ALTER TABLE files ADD COLUMN derived_from INTEGER")
+        if "album" not in {r[1] for r in self.m.db.execute("PRAGMA table_info(p3_files)")}:
+            self.m.db.execute("ALTER TABLE p3_files ADD COLUMN album REAL")  # photos scored before 0.9.5 re-scored
         self.m.db.commit()
         tools = cfg.tools
         self.ml = ft.ML(tools.ml.url if tools else "")
@@ -132,7 +135,7 @@ class Phase3(Phase2):
     def features(self, rows: list) -> None:
         """Fingerprint, hashes and class scores for photos that don't have them yet."""
         todo = [r for r in rows if not self.m.db.execute(
-            "SELECT 1 FROM p3_files WHERE file_id=? AND emb IS NOT NULL", (r["id"],)).fetchone()]
+            "SELECT 1 FROM p3_files WHERE file_id=? AND emb IS NOT NULL AND album IS NOT NULL", (r["id"],)).fetchone()]
         if not todo:
             return
         import numpy as np
@@ -157,11 +160,12 @@ class Phase3(Phase2):
                     embs, logits = self.ml.embed([c[1] for c in ok])
                     for (r, _b, hs, _e), emb, lg in zip(ok, embs, logits):
                         self.m.db.execute(
-                            "INSERT INTO p3_files (file_id, emb, hashes, scores, updated_at) VALUES (?, ?, ?, ?, ?) "
-                            "ON CONFLICT(file_id) DO UPDATE SET emb=excluded.emb, hashes=excluded.hashes, "
-                            "scores=excluded.scores, updated_at=excluded.updated_at",
+                            "INSERT INTO p3_files (file_id, emb, hashes, scores, album, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(file_id) DO UPDATE SET emb=excluded.emb, "
+                            "hashes=excluded.hashes, scores=excluded.scores, album=excluded.album, "
+                            "updated_at=excluded.updated_at",
                             (r["id"], np.asarray(emb, dtype=np.float16).tobytes(), json.dumps([f"{h:016x}" for h in hs]),
-                             json.dumps(ft.class_scores(lg)), self.m.now()))
+                             json.dumps(ft.class_scores(lg)), round(ft.album_score(lg), 3), self.m.now()))
                 self.m.db.commit()
                 prog.update(len(chunk), extra=chunk[-1][0]["current_path"].rsplit("/", 1)[-1])
 
@@ -267,14 +271,20 @@ class Phase3(Phase2):
                 out.append((self.pool_ids[start + int(i)], float(sims[i]) * 100.0))
         return sorted(out, key=lambda x: -x[1])
 
-    def album_check(self, r) -> dict | None:
-        """For a page-shaped scan: how many photos it holds by its shape (seams, prints on paper) and by Ollama.
-        Either one finding 2 or more makes it an album page. None if it isn't one (or you said it isn't)."""
-        if not ft.page_shaped(r["width"], r["height"]) or self.m.db.execute(
-                "SELECT 1 FROM flags WHERE file_id=? AND flag='not-album-page'", (r["id"],)).fetchone():
+    def album_check(self, r, md: dict) -> dict | None:
+        """Is this a page holding several photos (an album page)? Looked at when there's no camera in the EXIF
+        (scans - scanners count as no camera) or the image model's album score reaches phase3.album_score.
+        Ollama decides when it answers; the shape check (prints on paper, seams) only when it can't.
+        None if it isn't one, isn't looked at, or you said it isn't."""
+        make, model = md.get("make") or r["camera_make"], md.get("model") or r["camera_model"]
+        camera = bool((make or model or "").strip()) and not ft.is_scanner(make, model)
+        p3 = self.p3row(r["id"])
+        score = float(p3["album"] or 0.0) if p3 is not None and p3["album"] is not None else 0.0
+        if camera and score < self.p3.album_score:
             return None
-        shape = ft.album_count(r["current_path"])
-        found = {"shape": shape}
+        if self.m.db.execute("SELECT 1 FROM flags WHERE file_id=? AND flag='not-album-page'", (r["id"],)).fetchone():
+            return None
+        found = {"camera": f"{make or ''} {model or ''}".strip() if camera else "", "album_score": round(score, 2)}
         if self.ollama:
             try:
                 ans = ft.ask_ollama_album(self.ollama[0], self.ollama[1], ft.load(r["current_path"], 1024))
@@ -282,7 +292,10 @@ class Phase3(Phase2):
                 self.stats["asked-ollama-album"] += 1
             except ft.MLError as exc:
                 found["ollama_error"] = str(exc)[:120]
-        n = max(shape, found.get("ollama") or 0)
+        shape = ft.album_count(r["current_path"])
+        found["shape"] = shape
+        n = found["ollama"] if "ollama" in found else shape  # Ollama decides; shape only without it
+        found["decided_by"] = "Ollama" if "ollama" in found else "shape check (Ollama not available)"
         return found | {"regions": n} if n >= 2 else None
 
     def _album(self, file_id: int) -> bool:
@@ -507,7 +520,7 @@ class Phase3(Phase2):
                     self.review("classify", r, c["dest"], detail, False)
                     self.stats[f"review:{c['dest']}"] += 1
                     continue  # waiting for review: not used as a duplicate keeper meanwhile
-                album = self.album_check(r)
+                album = self.album_check(r, md)
                 if album:  # several photos on one scan: not a duplicate of anything (#93)
                     regions = album["regions"]
                     detail = album | {"size": f"{r['width']}x{r['height']}"}

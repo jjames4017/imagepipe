@@ -18,6 +18,7 @@ class Phase3Config:
     ml_batch: int = 32                # images per call to imagepipe-ml
     workers: int = 6                  # threads preparing images
     use_ollama: bool = True           # ask Ollama about unsure images (if it is set up)
+    album_score: float = 0.05         # camera photos with this album/collage score (0-100) or more get the album question
 
 
 def parse_phase3(data) -> Phase3Config:
@@ -41,6 +42,7 @@ def parse_phase3(data) -> Phase3Config:
             ml_batch=int(data.get("ml_batch", d.ml_batch)),
             workers=int(data.get("workers", d.workers)),
             use_ollama=bool(data.get("use_ollama", d.use_ollama)),
+            album_score=float(data.get("album_score", d.album_score)),
         )
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"phase3: {exc}") from exc
@@ -48,6 +50,8 @@ def parse_phase3(data) -> Phase3Config:
         raise ConfigError("phase3: need 50 <= review_similarity <= auto_similarity <= 100")
     if not 0 <= cfg.classify_review <= cfg.classify_auto <= 100:
         raise ConfigError("phase3: need 0 <= classify_review <= classify_auto <= 100")
+    if not 0 <= cfg.album_score <= 100:
+        raise ConfigError("phase3: album_score must be 0-100")
     if cfg.ml_batch < 1 or cfg.workers < 1 or cfg.min_free_gpu_mb < 0 or cfg.ocr_words < 0:
         raise ConfigError("phase3: ml_batch and workers must be at least 1; the others can't be negative")
     return cfg
