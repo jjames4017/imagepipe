@@ -194,6 +194,11 @@ PHASE3 = [
     {"key": "min_free_gpu_mb", "type": "int", "label": "Free GPU memory needed (MB)", "default": 3000,
      "help": "Phase 3 won't start with less free memory on imagepipe-ml's GPU"},
     {"key": "use_ollama", "type": "bool", "label": "Ask Ollama about unsure images", "default": True},
+    {"key": "service_wait_minutes", "type": "int", "label": "Ollama / imagepipe-ml down: wait up to (minutes)",
+     "default": 60,
+     "help": "If Ollama or imagepipe-ml stops answering during a run (for example while a backup restarts it), phase 3 "
+             "waits and tries again every minute for up to this long, with a message to your phone, then carries on. "
+             "Still down after that: the run stops cleanly and the next run carries on with the same batch"},
     {"key": "album_score", "type": "float", "label": "Album pages: also ask about camera photos scoring at least",
      "default": 0.05,
      "help": "Ollama is asked whether a photo is a page holding several photos when it has no camera in its EXIF "

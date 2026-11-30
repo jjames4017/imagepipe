@@ -634,8 +634,8 @@ $("#pdf-projects-load").onclick = async () => {
 const DIRTY = {reviews: {}, conflicts: {}};   // card id -> {choice, similar}; saved on Previous/Next/page/Process
 const dirtyCount = scope => Object.keys(DIRTY[scope]).length;
 async function saveChoices(scope) {
-  const items = Object.entries(DIRTY[scope]).map(([id, v]) => v.group ? {group: v.group, keep: v.keep} :
-    ({id: Number(id), choice: v.choice, similar: !!v.similar}));
+  const items = Object.entries(DIRTY[scope]).map(([id, v]) => v.group ? {group: v.group, keep: v.keep, date_from: v.date_from, gps_from: v.gps_from} :
+    ({id: Number(id), choice: v.choice, similar: !!v.similar, date_from: v.date_from, gps_from: v.gps_from}));
   if (!items.length) return true;
   try { await api("/api/decisions/save", {scope, items}); DIRTY[scope] = {}; return true; }
   catch (e) { showMsg($(scope === "reviews" ? "#rv-msg" : "#cf-msg"), "Choices not saved: " + e.message, false); return false; }
@@ -727,7 +727,7 @@ const mapLink = c => c.lat !== undefined ? ` <a target="_blank" rel="noopener" h
 const CF_SAVED = {};
 // with "undecided only", cards given a choice drop out of the list: moving on starts that much earlier
 const shift = (scope, box, off, cur) => $(box).checked && off > cur ?
-  off - Object.values(DIRTY[scope]).filter(v => v.choice || (v.keep && v.keep.length)).length : off;
+  off - Object.values(DIRTY[scope]).filter(v => v.choice || (v.keep && v.keep.length)).length : off;  // picks alone don't decide
 async function goConflicts(off) { off = shift("conflicts", "#cf-undecided", off, cfOff); if (await saveChoices("conflicts")) loadConflicts(off); }
 async function loadConflicts(off) {
   cfOff = Math.max(0, off);
@@ -752,6 +752,9 @@ async function loadConflicts(off) {
     const help = x => write ? `${x.source}: ${x.note || ""} - done when the batch is processed.` :
       `Writes ${valText(x)} into the kept photo (${c.field === "date" ? "its date taken" : "its location"}) when the batch is processed.`;
     const btn = (key, x) => pending ? `<button class="b${chosen === key ? " chosen" : ""}" data-pick="${c.id}" data-key="${esc(key)}">${write ? "Do this" : "Use this"}</button>${HELP(help(x))}` : "";
+    const notsame = pending && c.notsame ? `<tr class="recrow"><td><b>Not the same photo</b><div class="muted">these are different photos</div></td>
+      <td>The other photo comes back from 08-size-dup as a photo of its own; what it added to this one is taken off.</td>
+      <td><button class="b${chosen === "notsame" ? " chosen" : ""}" data-pick="${c.id}" data-key="notsame">Keep both</button>${HELP("When the batch is processed: the other photo comes back from sorted/excluded/08-size-dup into its batch as a photo of its own, with its own date and place. The keywords, captions, faces and rating it added to this photo when they were merged are taken off again (merges made before 0.9.8 weren't recorded, so for those it stays). This conflict closes, and the two are never matched again.")}</td></tr>` : "";
     const rows = c.candidates.map(x => `<tr><td>${esc(x.source)}</td><td>${write ? esc(valText(x)) : `<code>${esc(valText(x))}</code>`}${mapLink(x)}</td><td>${btn(x.key, x)}</td></tr>`).join("") +
       (write ? `<tr class="recrow"><td><b>Why</b></td><td colspan="2">${esc((rec || {}).why || "")}<div class="muted"><code>${esc((rec || {}).message || "")}</code></div></td></tr>` :
       rec ? `<tr class="recrow"><td><b>Recommended</b><div class="muted">${esc(rec.why || "")}</div></td>
@@ -763,7 +766,7 @@ async function loadConflicts(off) {
         <span class="muted">card ${c.id} - batch ${esc(c.batch || "")}</span></div>
       <div class="path muted">${esc(c.current_path || "")}</div>
       <div class="thumbs">${thumbs}</div>
-      <table><thead><tr><th>${write ? "Option" : "Source"}</th><th>${write ? "What it does" : "Value"}</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+      <table><thead><tr><th>${write ? "Option" : "Source"}</th><th>${write ? "What it does" : "Value"}</th><th></th></tr></thead><tbody>${rows}${notsame}</tbody></table>
       ${pending ? (c.similar ? `<label class="inline" style="margin-top:6px"><input type="checkbox" data-similar="${c.id}"${(DIRTY.conflicts[c.id] || {}).similar ? " checked" : ""}>
         give all ${c.similar.toLocaleString()} similar conflict(s) the same choice</label>${HELP("When this page is saved, every similar waiting conflict (same kind, same cause) gets the choice made here, where that option exists for it. You can still change any of them before processing.")}`
         : `<div class="muted" style="margin-top:6px">No similar conflicts.</div>`)
@@ -854,15 +857,51 @@ function markGroup(id, keep) {
 }
 const rvChoice = it => it.type === "group" ? (DIRTY.reviews["g" + it.id] ? DIRTY.reviews["g" + it.id].keep : it.keep) :
   ((DIRTY.reviews[it.id] || {}).choice ?? it.choice);
+// dates and places of the copies, and "Use this date / place" when they disagree (#116)
+const fmtDate = w => w && w.date ? w.date + (w.offset || "") : "";
+const fmtGps = w => w && w.gps ? `${Number(w.gps[0]).toFixed(5)}, ${Number(w.gps[1]).toFixed(5)}` : "";
+function whenMap(it) {
+  if (it.type === "group") { const m = {}; (it.details || []).forEach(d => Object.assign(m, d.when || {})); return m; }
+  return (it.detail || {}).when || {};
+}
+const rvKey = it => it.type === "group" ? "g" + it.id : it.id;
+function rvPick(it) {
+  const d = DIRTY.reviews[rvKey(it)];
+  return d && ("date_from" in d || "gps_from" in d) ? {date: d.date_from, gps: d.gps_from} : (it.date_pick || {});
+}
+function whenHtml(it, fid) {
+  const m = whenMap(it), w = m[fid]; if (!w) return "";
+  const differ = f => new Set(Object.values(m).map(f).filter(Boolean)).size > 1;
+  const pick = rvPick(it); let h = "";
+  const one = (f, field, label, what) => { if (!f(w)) return "";
+    return `<div class="muted">${what} ${esc(f(w))}</div>` + (differ(f) ? `<button class="b${pick[field] == fid ? " chosen" : ""}" data-use="${field}" data-fid="${fid}" data-it="${it.id}">${label}</button>` : ""); };
+  h += one(fmtDate, "date", "Use this date", "taken");
+  h += one(fmtGps, "gps", "Use this place", "at");
+  return h;
+}
+function setPick(it, field, fid) {
+  const key = rvKey(it), prev = DIRTY.reviews[key], pick = rvPick(it);
+  const entry = prev ? {...prev} : (it.type === "group" ? {group: it.cards, keep: rvChoice(it) || []} : {choice: rvChoice(it) || ""});
+  entry.date_from = pick.date; entry.gps_from = pick.gps;
+  entry[field + "_from"] = pick[field] == fid ? null : fid;
+  DIRTY.reviews[key] = entry;
+  $$(`[data-it="${it.id}"][data-use="${field}"]`).forEach(b => b.classList.toggle("chosen", b.dataset.fid == entry[field + "_from"]));
+  $(`[data-card="${it.id}"]`).classList.add("unsaved");
+  loadBar("reviews", "rv");
+}
 function setGroup(it, keep) {
   const saved = JSON.stringify(it.keep || null), now = JSON.stringify(keep && keep.length ? keep : null);
-  if (saved === now) delete DIRTY.reviews["g" + it.id]; else DIRTY.reviews["g" + it.id] = {group: it.cards, keep: keep || []};
+  const prev = DIRTY.reviews["g" + it.id] || {};
+  if (saved === now && !prev.date_from && !prev.gps_from) delete DIRTY.reviews["g" + it.id];
+  else DIRTY.reviews["g" + it.id] = {group: it.cards, keep: keep || [], date_from: prev.date_from, gps_from: prev.gps_from};
   markGroup(it.id, keep && keep.length ? keep : null);
   const card = $(`[data-card="${it.id}"]`); card.classList.toggle("unsaved", saved !== now); card.classList.toggle("decided", saved === now && !!it.keep);
   loadBar("reviews", "rv");
 }
 function setCard(it, choice) {
-  if (choice === (RV_SAVED[it.id] || "")) delete DIRTY.reviews[it.id]; else DIRTY.reviews[it.id] = {choice};
+  const prev = DIRTY.reviews[it.id] || {};
+  if (choice === (RV_SAVED[it.id] || "") && !prev.date_from && !prev.gps_from) delete DIRTY.reviews[it.id];
+  else DIRTY.reviews[it.id] = {choice, date_from: prev.date_from, gps_from: prev.gps_from};
   chooseButtons("reviews", it.id, choice); markCard($(`[data-card="${it.id}"] .row`), RV_SAVED[it.id] || "", choice);
   if (it.kind === "duplicate" || it.kind === "crop") markPair(it.id, choice);
 }
@@ -874,7 +913,7 @@ function renderGroup(it) {
   const chosen = rvChoice(it);
   const figs = it.photos.map((f, i) => f ? `<figure data-img="${f.id}">${thumbImg(f.id, "Image " + (i + 1))}
       <b>Image ${i + 1}</b>${f.id === it.recommended ? ` <span class="rec">recommended</span>` : ""}
-      <div class="muted">${esc(f.pipeline_id || "")} ${f.width || "?"}x${f.height || "?"}</div><span class="tag"></span>
+      <div class="muted">${esc(f.pipeline_id || "")} ${f.width || "?"}x${f.height || "?"}</div>${whenHtml(it, f.id)}<span class="tag"></span>
       <div><button class="b" data-toggle="${f.id}" data-g="${it.id}">Keep this one</button>
       <button class="b" data-only="${f.id}" data-g="${it.id}">Keep only this one</button></div></figure>` : "").join("");
   const pairs = it.details.map(d => `card ${d.card}: ${esc(d.kind)} ${d.emb ?? "?"}% / hash ${d.hash ?? "?"}%`).join(" · ");
@@ -895,9 +934,9 @@ async function loadReviews(off) {
   if (rvOff && rvOff >= r.total) return loadReviews(Math.max(0, Math.floor((r.total - 1) / RV_PAGE) * RV_PAGE));
   $("#rv-count").textContent = `${r.total.toLocaleString()} item(s)`;
   $("#rv-bar").hidden = !pendingView;
-  const fig = (f, label, n, rec) => f ? `<figure data-img="${f.id}">${thumbImg(f.id, label)}
+  const fig = (f, label, n, rec, it) => f ? `<figure data-img="${f.id}">${thumbImg(f.id, label)}
       ${n ? `<b>Image ${n}</b>${rec ? ` <span class="rec">recommended</span>` : ""}` : esc(label)}
-      <div class="muted">${esc(f.pipeline_id || "")} ${f.width || "?"}x${f.height || "?"}</div><span class="tag"></span></figure>` : "";
+      <div class="muted">${esc(f.pipeline_id || "")} ${f.width || "?"}x${f.height || "?"}</div>${it ? whenHtml(it, f.id) : ""}<span class="tag"></span></figure>` : "";
   r.items.forEach(it => { RV_ITEMS[it.id] = it; });
   $("#rv-list").innerHTML = r.items.map(it => {
     if (it.type === "group") return renderGroup(it);
@@ -913,12 +952,13 @@ async function loadReviews(off) {
         `${d.camera ? ` - taken with ${esc(d.camera)}, album score ${d.album_score}` : ""}</div>`
       : `image model ${d.emb}% / hash ${d.hash}%${d.crop !== undefined ? ` / crop match ${d.crop}%` : ""}` +
         (d.why_keep ? `<div class="muted">Image 2 is recommended because it ${d.why_keep === "shows more of the scene" ? "shows more of the scene" : "is " + esc(d.why_keep)}` +
-          `${d.fewer_pixels ? " - note: it has fewer pixels than image 1" : ""}</div>` : "");
+          `${d.fewer_pixels ? " - note: it has fewer pixels than image 1" : ""}</div>` : "") +
+        (d.held ? `<div class="warn">Not merged automatically: ${esc(d.held)}. If you keep one image, the kept image's own date and place are used unless you pick another.</div>` : "");
     const tag = it.dry ? `<span class="pill">${it.auto ? "would be automatic" : "would go to review"}</span>` :
       it.status !== "pending" ? `<span class="pill">${esc(it.status)}${it.decided_at ? " " + esc(it.decided_at) : ""}</span>` : "";
     const pending = it.status === "pending";
     const cls = !pending ? "" : chosen !== it.choice ? " unsaved" : chosen ? " decided" : "";
-    const pics = pair ? fig(it.file, "Image 1", 1, false) + fig(it.other, "Image 2", 2, true) : fig(it.file, "this photo", 0, false);
+    const pics = pair ? fig(it.file, "Image 1", 1, false, it) + fig(it.other, "Image 2", 2, true, it) : fig(it.file, "this photo", 0, false);
     return `<div class="conf${cls}" data-card="${it.id}"><div class="row" style="justify-content:space-between"><b>${esc(KIND[it.kind] || it.kind)} - ${esc(it.proposal)}</b>
       ${tag} <span class="muted">card ${it.id} - batch ${esc(it.batch || "")}</span></div>
       <div class="thumbs">${pics}</div>
@@ -939,6 +979,7 @@ async function loadReviews(off) {
     setGroup(it, keep);
   });
   $$("[data-only]").forEach(b => b.onclick = () => setGroup(RV_ITEMS[b.dataset.g], [Number(b.dataset.only)]));
+  $$("[data-use]").forEach(b => b.onclick = () => setPick(RV_ITEMS[b.dataset.it], b.dataset.use, Number(b.dataset.fid)));
   fillPager("rv", r.total, rvOff, RV_PAGE);
   if (pendingView) loadBar("reviews", "rv");
 }

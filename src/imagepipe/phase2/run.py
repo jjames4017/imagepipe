@@ -82,6 +82,24 @@ def say(msg: str) -> None:
     log.info(msg)
 
 
+MERGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS merges (       -- what each merged copy added to its keeper (0.9.8, #116: to undo it)
+    id         INTEGER PRIMARY KEY,
+    keeper_id  INTEGER NOT NULL,
+    loser_id   INTEGER NOT NULL,
+    added      TEXT,                      -- JSON: keywords, captions, faces (names), rating_before
+    created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_merges_pair ON merges (keeper_id, loser_id);
+CREATE TABLE IF NOT EXISTS not_same (     -- pairs you said are different photos: never matched again (#116)
+    a_id       INTEGER NOT NULL,
+    b_id       INTEGER NOT NULL,
+    created_at TEXT,
+    PRIMARY KEY (a_id, b_id)
+);
+"""
+
+
 def excluded_name(pid: str, name: str) -> str:
     """<ID>_<name> in an excluded folder; just <ID>.<ext> when the name already is the ID (#110)."""
     rest = strip_id(name)
@@ -118,6 +136,7 @@ class Phase2:
         self.processing = self.tc.imagepipe_dir / "processing"
         self.excluded = self.tc.sorted_dir / "excluded"
         self.excluded_csv = cfg.reports_dir / "excluded.csv"
+        self.m.db.executescript(MERGE_SCHEMA)
         have = {r[1] for r in self.m.db.execute("PRAGMA table_info(files)")}
         if "derived_from" not in have:  # a working copy (RAW -> JPEG, BMP -> PNG) points at its original
             self.m.db.execute("ALTER TABLE files ADD COLUMN derived_from INTEGER")
@@ -602,17 +621,28 @@ class Phase2:
         gps_cands = [{"key": "gps-kept", "source": "kept copy", "lat": kmd["gps"][0], "lon": kmd["gps"][1],
                       "file_id": k["id"]}] if kmd.get("gps") else []
         for n, (lo, md) in enumerate(losers, 1):
+            added = {"keywords": [], "captions": [], "faces": [], "rating_before": None}
             for c in md.get("captions") or []:
                 if c not in captions:
                     captions.append(c)
+                    added["captions"].append(c)
             for kw in md.get("keywords") or []:
                 if kw not in keywords:
                     keywords.append(kw)
+                    added["keywords"].append(kw)
             if md.get("rating") is not None and (rating is None or md["rating"] > rating):
+                added["rating_before"] = {"value": rating}
                 rating = md["rating"]
-            merged = meta.merge_regions(new_regions or regions, md.get("regions"))
+            before = new_regions or regions
+            merged = meta.merge_regions(before, md.get("regions"))
             if merged:
+                old_keys = {(r.get("Name"), json.dumps(r.get("Area"), sort_keys=True))
+                            for r in ((before or {}).get("RegionList") or [])}
+                added["faces"] = [r for r in merged["RegionList"]
+                                  if (r.get("Name"), json.dumps(r.get("Area"), sort_keys=True)) not in old_keys]
                 new_regions = merged
+            self.m.db.execute("INSERT INTO merges (keeper_id, loser_id, added, created_at) VALUES (?, ?, ?, ?)",
+                              (k["id"], lo["id"], json.dumps(added), self.m.now()))
             if md.get("date"):
                 c = {"key": f"exif-copy{n}", "source": f"copy {n} (EXIF)", "date": md["date"], "offset": md.get("offset"),
                      "file_id": lo["id"]}
@@ -756,6 +786,111 @@ class Phase2:
         return True, msg
 
     # -- write failures (Conflicts tab) ---------------------------------------------------------
+    def split_merge(self, keeper_id: int, loser_id: int) -> str:
+        """'Not the same photo' (#116): the merged copy comes back from 08-size-dup as a photo of its own, what it
+        added to the keeper is taken off again (merges made from 0.9.8 on, which are recorded), and the pair is
+        never matched again. Returns what was done."""
+        k, lo = self.row(keeper_id), self.row(loser_id)
+        if k is None or lo is None:
+            raise ValueError("photo not in the manifest")
+        notes = []
+        if lo["status"] == "excluded" and (lo["excluded_reason"] or "").startswith("08-size-dup"):
+            src = Path(lo["current_path"])
+            dest_dir = self.processing / (lo["batch"] or "returned") / (lo["category"] or "images") / \
+                Path(lo["rel_path"] or "x").parent
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = free_name(dest_dir / f"{lo['pipeline_id']}{src.suffix}")
+            transfer(str(src), dest, None, self.tc.verify)
+            side = meta.sidecar_for(src)
+            if side.is_file():
+                transfer(str(side), meta.sidecar_for(dest), None, self.tc.verify)
+            self.update(lo["id"], status="processed", excluded_reason=None, keeper_pipeline_id=None,
+                        current_path=to_db(str(dest)))
+            self.m.db.execute("DELETE FROM copies WHERE file_id=? AND dup_file_id=?", (k["id"], lo["id"]))
+            self._drop_excluded_csv(lo["pipeline_id"], str(src))
+            self.m.event(self.run_id, lo["id"], STAGE, "returned", f"not the same photo as {k['pipeline_id']}")
+            notes.append(f"{lo['pipeline_id']} back as a photo of its own")
+        rows = self.m.db.execute("SELECT id, added FROM merges WHERE keeper_id=? AND loser_id=?",
+                                 (k["id"], lo["id"])).fetchall()
+        if rows and k["current_path"] and Path(k["current_path"]).is_file():
+            kmd = meta.read_meta(self.tools.r, k["current_path"])
+            keywords, captions = list(kmd.get("keywords") or []), list(kmd.get("captions") or [])
+            regions, rating = kmd.get("regions"), kmd.get("rating")
+            tags: dict = {}
+            new_regions = None
+            for row in rows:
+                added = json.loads(row["added"] or "{}")
+                keywords = [x for x in keywords if x not in added.get("keywords", [])]
+                captions = [x for x in captions if x not in added.get("captions", [])]
+                gone = {(f.get("Name"), json.dumps(f.get("Area"), sort_keys=True)) for f in added.get("faces", [])}
+                if gone and regions and regions.get("RegionList"):
+                    regions = dict(regions, RegionList=[f for f in regions["RegionList"]
+                                                        if (f.get("Name"), json.dumps(f.get("Area"), sort_keys=True))
+                                                        not in gone])
+                    new_regions = regions
+                if added.get("rating_before") is not None:
+                    rating = added["rating_before"].get("value")
+            if keywords != list(kmd.get("keywords") or []):
+                tags["XMP-dc:Subject"] = keywords
+            if captions != list(kmd.get("captions") or []):
+                tags["XMP-dc:Description"] = " | ".join(captions)
+            if rating != kmd.get("rating"):
+                tags["XMP:Rating"] = rating if rating is not None else ""
+            if tags or new_regions:
+                ok, msg = meta.safe_write(self.tools, Path(k["current_path"]), tags, regions_json=new_regions)
+                if ok:
+                    self.update(k["id"], sha256_written=meta.sha256_file(k["current_path"]))
+                    notes.append(f"what it had added was taken off {k['pipeline_id']}")
+                else:
+                    notes.append(f"couldn't take its metadata off {k['pipeline_id']}: {msg[:120]}")
+            self.m.db.execute("DELETE FROM merges WHERE keeper_id=? AND loser_id=?", (k["id"], lo["id"]))
+        elif not rows:
+            notes.append(f"merged before 0.9.8 (not recorded): metadata it added to {k['pipeline_id']} left there")
+        a, b = sorted((k["id"], lo["id"]))
+        self.m.db.execute("INSERT OR IGNORE INTO not_same (a_id, b_id, created_at) VALUES (?, ?, ?)", (a, b, self.m.now()))
+        self.m.event(self.run_id, k["id"], STAGE, "not-same", f"{lo['pipeline_id']}: " + "; ".join(notes))
+        return "; ".join(notes)
+
+    def _drop_excluded_csv(self, pid: str, path: str) -> None:
+        if not self.excluded_csv.is_file():
+            return
+        with open(self.excluded_csv, newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        keep = [r for r in rows if not (r.get("pipeline_id") == pid and r.get("excluded_path") == path)]
+        if len(keep) == len(rows):
+            return
+        tmp = self.excluded_csv.with_name(self.excluded_csv.name + ".tmp")
+        with open(tmp, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=EXCLUDED_COLUMNS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(keep)
+        os.replace(tmp, self.excluded_csv)
+
+    def not_same_conflict(self, conflict_id: int) -> dict:
+        """The Conflicts tab's 'Not the same photo - keep both': every copy in the conflict that was merged into this
+        photo as a similar duplicate comes back; the photo's conflicts about those copies close."""
+        c = self.m.db.execute("SELECT * FROM conflicts WHERE id=?", (conflict_id,)).fetchone()
+        if c is None or c["status"] != "pending":
+            raise ValueError("That conflict isn't waiting any more")
+        others = {x.get("file_id") for x in json.loads(c["candidates"])} - {c["file_id"], None}
+        others = [o for o in others if (self.row(o) or {"excluded_reason": ""})["excluded_reason"]
+                  and (self.row(o)["excluded_reason"] or "").startswith("08-size-dup")]
+        if not others:
+            raise ValueError("no copy in this conflict was merged as a similar photo")
+        msgs = [self.split_merge(c["file_id"], o) for o in others]
+        for cc in self.m.db.execute("SELECT * FROM conflicts WHERE file_id=? AND status='pending'", (c["file_id"],)):
+            ids_ = {x.get("file_id") for x in json.loads(cc["candidates"])}
+            if ids_ & set(others):
+                self.m.db.execute("UPDATE conflicts SET status='resolved', chosen=?, resolved_at=? WHERE id=?",
+                                  (json.dumps({"key": "notsame"}), self.m.now(), cc["id"]))
+        f = self.row(c["file_id"])
+        left = self.m.db.execute("SELECT COUNT(*) FROM conflicts WHERE file_id=? AND status='pending'",
+                                 (f["id"],)).fetchone()[0]
+        if left == 0 and f["status"] == "pending-conflict":
+            self.update(f["id"], status="processed")
+        self.m.db.commit()
+        return {"resolved": 1, "failed": [], "message": "; ".join(msgs)}
+
     def tidy_excluded_names(self, dry_run: bool = False) -> dict:
         """Rename excluded files named <ID>_<ID>.<ext> (before 0.9.7) to <ID>.<ext> (#110): the file, its .xmp
         sidecar, the manifest and excluded.csv. In place, in the same folder."""

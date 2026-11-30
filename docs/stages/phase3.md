@@ -19,7 +19,11 @@ Signals, cheapest first:
 1. File clues - "Screenshot" in the name, an exact phone/computer screen size with
    no camera, camera EXIF (makes a non-photo call less sure). A **scanner's** make
    and model in the EXIF (Epson Perfection, CanoScan, HP Scanjet, ScanSnap, Coolscan
-   and so on) doesn't count as a camera (#96).
+   and so on) doesn't count as a camera (#96). **A photo with camera EXIF is only a
+   screenshot or meme if Ollama agrees** (0.9.8, #114): Ollama is asked whatever the
+   image model's score; if it doesn't agree (or isn't set up) the photo is kept
+   (counted `camera-kept-as-photo`). Phone screenshots carry no camera make or model,
+   so they aren't affected.
 2. The image model's scores for: photograph, scanned old print, photo-album page
    with handwritten captions (all count as **photo**), screenshot, meme, graphic,
    document/letter/receipt, ID card or passport (document).
@@ -47,6 +51,17 @@ in the same run, and small photos waiting in `09-small-no-match`):
 
 1. Candidates by the image model's fingerprint (cosine similarity).
 2. Confirmed with a perceptual hash in all 8 rotations/mirrors.
+
+**Copies must agree on when and where to be merged automatically (0.9.8, #116).**
+Two photos that score as an automatic duplicate are only merged without asking when
+their "date taken" is the same (within a second), one has none, or they differ by an
+exact number of quarter-hours (a time-zone fix), **and** their locations are within
+50 m (or one has none). Otherwise the pair goes to the Review tab first (counted
+`auto-held:dates-differ`): the card shows each image's date and place with **Use
+this date** / **Use this place**, and when you keep one image the date and place
+picked there (else the kept image's own) are used - no separate conflict card. Pairs
+you have said are different photos (see *Not the same photo* on the Conflicts tab)
+are never matched again.
 
 | Result | What happens |
 |---|---|
@@ -229,6 +244,18 @@ for planning - batches, photos, and from the last run's speed roughly how long a
 when it should finish - then shows a **Whole job** progress line (photos across all
 batches, rate and ETA) beside each batch's own lines. Phase 2 runs of several
 batches do the same. The speed is remembered in the manifest for next time.
+
+**One bad photo never stops a run (0.9.8, #113):** a photo that fails (for example
+damaged EXIF that can't be used to turn it upright - it is then used as stored) is
+recorded as `error` in the report and the run carries on. A batch run again after a
+stop doesn't make a second card for a photo that already has one waiting (#117).
+
+**Ollama or imagepipe-ml stops answering (0.9.8, #115)** - for example while a backup
+restarts it: phase 3 waits, trying every minute, for up to **Ollama / imagepipe-ml
+down: wait up to** (`service_wait_minutes`, 60) minutes, with a phone message when it
+starts waiting and when it carries on. It checks both before every batch too. Still
+down after that: the run stops cleanly (status *stopped*), everything done is kept,
+and the next run carries on with the same batch.
 
 **GPU check:** each run first asks imagepipe-ml how much GPU memory is free and
 won't start below **Free GPU memory needed** (`min_free_gpu_mb`). Check with

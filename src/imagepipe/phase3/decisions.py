@@ -23,6 +23,8 @@ from imagepipe.phase3.run import (
     Stale,
     apply_review,
     close_review,
+    last_conflict,
+    settle_merge,
     group_photos,
     group_recommended,
     link_groups,
@@ -63,8 +65,10 @@ def save(cfg, scope: str, items: list[dict]) -> dict:
     try:
         now = m.now()
         for it in items:
+            pick = {k: int(it[f"{k}_from"]) for k in ("date", "gps") if it.get(f"{k}_from")} or None
             if scope == "reviews" and it.get("group"):
-                saved += _save_group(m, [int(x) for x in it["group"]], [int(x) for x in it.get("keep") or []], now)
+                saved += _save_group(m, [int(x) for x in it["group"]], [int(x) for x in it.get("keep") or []], now,
+                                     pick)
                 continue
             rid, choice = int(it.get("id") or 0), str(it.get("choice") or "")
             if scope == "reviews":
@@ -73,21 +77,21 @@ def save(cfg, scope: str, items: list[dict]) -> dict:
                     continue
                 if choice == "group" or (choice and choice not in CHOICES.get(rv["kind"], ())):
                     raise ValueError(f"'{choice}' isn't a choice for a {rv['kind']} card")
-                m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=NULL WHERE id=?",
-                             (choice or None, now, rid))
+                m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=NULL, date_pick=? WHERE id=?",
+                             (choice or None, now, json.dumps(pick) if pick else None, rid))
                 saved += 1
                 continue
             c = m.db.execute("SELECT * FROM conflicts WHERE id=?", (rid,)).fetchone()
             if c is None or c["status"] != "pending":
                 continue
-            if choice and not cf.choice_ok(c, choice):
+            if choice and not cf.choice_ok(c, choice, m.db):
                 raise ValueError(f"'{choice}' isn't one of conflict {rid}'s options")
             m.db.execute("UPDATE conflicts SET choice=?, choice_at=? WHERE id=?", (choice or None, now, rid))
             saved += 1
             if it.get("similar") and choice:
                 for o in m.db.execute("SELECT * FROM conflicts WHERE status='pending' AND signature=? AND id != ?",
                                       (c["signature"], rid)).fetchall():
-                    if cf.choice_ok(o, choice):
+                    if choice != "notsame" and cf.choice_ok(o, choice, m.db):
                         m.db.execute("UPDATE conflicts SET choice=?, choice_at=? WHERE id=?", (choice, now, o["id"]))
                         similar += 1
         m.db.commit()
@@ -96,7 +100,7 @@ def save(cfg, scope: str, items: list[dict]) -> dict:
         m.close()
 
 
-def _save_group(m, card_ids: list[int], keep: list[int], now: str) -> int:
+def _save_group(m, card_ids: list[int], keep: list[int], now: str, pick: dict | None = None) -> int:
     cards = [m.db.execute("SELECT * FROM reviews WHERE id=?", (i,)).fetchone() for i in card_ids]
     cards = [c for c in cards if c is not None and c["status"] == "pending"]
     if not cards:
@@ -107,8 +111,9 @@ def _save_group(m, card_ids: list[int], keep: list[int], now: str) -> int:
     if keep and not set(keep) <= set(photos):
         raise ValueError("a kept photo isn't in that group")
     for c in cards:
-        m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=? WHERE id=?",
-                     ("group" if keep else None, now, json.dumps(keep) if keep else None, c["id"]))
+        m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=?, date_pick=? WHERE id=?",
+                     ("group" if keep else None, now, json.dumps(keep) if keep else None,
+                      json.dumps(pick) if pick else None, c["id"]))
     return len(cards)
 
 
@@ -264,13 +269,22 @@ def _process_conflicts(cfg, batch: str, field: str, rows_out: list) -> None:
             for c in todo:
                 f = p.row(c["file_id"])
                 prog.update(extra=Path(f["current_path"] or "").name if f else str(c["id"]))
+                now = p.m.db.execute("SELECT status FROM conflicts WHERE id=?", (c["id"],)).fetchone()
+                if now is None or now[0] != "pending":  # settled by an earlier choice (e.g. not the same photo)
+                    rows_out.append([c["id"], c["field"], c["batch"], f["pipeline_id"] if f else "",
+                                     f["current_path"] if f else "", c["choice"], "closed",
+                                     "settled by an earlier choice in this run"])
+                    continue
                 try:
-                    if c["field"] == "write":
+                    if c["choice"] == "notsame":  # not the same photo: the merged copy comes back (#116)
+                        res = p.not_same_conflict(c["id"])
+                    elif c["field"] == "write":
                         res = p.resolve_write(c["id"], c["choice"], False)
                     else:
                         res = cf.resolve(p.m, p.tools, c["id"], c["choice"], False)
                     ok = res["resolved"] == 1
-                    msg = "; ".join(x["why"] for x in res["failed"]) or ("done" if ok else "option not available")
+                    msg = res.get("message") or "; ".join(x["why"] for x in res["failed"]) or \
+                        ("done" if ok else "option not available")
                 except (ValueError, OSError) as exc:
                     ok, msg = False, str(exc)
                 rows_out.append([c["id"], c["field"], c["batch"], f["pipeline_id"] if f else "",
@@ -303,8 +317,10 @@ def _apply_group(p, cards) -> str:
         keep = p.row(target)
         sim = max((float(json.loads(c["detail"] or "{}").get("sim") or 0) for c in cards
                    if fid in (c["file_id"], c["other_id"])), default=0.0)
+        before = last_conflict(p)
         p.apply_duplicate(keep, meta.read_meta(p.tools.r, keep["current_path"]), lose,
                           meta.read_meta(p.tools.r, lose["current_path"]), sim)
+        settle_merge(p, target, before, json.loads(cards[0]["date_pick"] or "null"))
         moved.append(lose["pipeline_id"])
     msg = (f"kept {', '.join(p.row(f)['pipeline_id'] for f in kept)}; {len(moved)} merged into "
            f"{p.row(target)['pipeline_id']} and moved to 08-size-dup") + \

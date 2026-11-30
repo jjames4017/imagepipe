@@ -79,7 +79,10 @@ def load(path: str, edge: int = THUMB) -> Image.Image:
             im.draft("RGB", (edge * 2, edge * 2))  # JPEG: decode at a smaller scale - much faster
         except Exception:  # noqa: BLE001 - not a JPEG
             pass
-        im = ImageOps.exif_transpose(im)
+        try:
+            im = ImageOps.exif_transpose(im)
+        except Exception:  # noqa: BLE001 - damaged EXIF (#113): use the picture as stored
+            im.load()
         im = im.convert("RGB")
         im.thumbnail((edge, edge))
         return im
@@ -386,9 +389,23 @@ def _post(url: str, body: dict, timeout: int = TIMEOUT):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as exc:
+        if exc.code in (502, 503, 504):
+            raise MLDown(f"{url}: HTTP {exc.code} - not answering") from exc
         raise MLError(f"{url}: HTTP {exc.code} {exc.read(300)!r}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise MLError(f"can't reach {url}: {exc}") from exc
+        raise MLDown(f"can't reach {url}: {exc}") from exc
+
+
+class MLDown(MLError):
+    """The service isn't answering at all (stopped, restarting, unreachable) - worth waiting for (#115)."""
+
+
+def ollama_up(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/api/tags", timeout=20) as r:
+            return r.status == 200
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
 
 
 class ML:
@@ -402,7 +419,7 @@ class ML:
             with urllib.request.urlopen(f"{self.url}/health", timeout=30) as r:
                 return json.loads(r.read())
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            raise MLError(f"can't reach imagepipe-ml at {self.url}: {exc}") from exc
+            raise MLDown(f"can't reach imagepipe-ml at {self.url}: {exc}") from exc
 
     def embed(self, images_b64: list[str]) -> tuple[list, list]:
         """(fingerprints, logits) - logits for LABELS followed by ALBUM_LABELS."""

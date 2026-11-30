@@ -131,6 +131,13 @@ as `pending-conflict` until every conflict for it is resolved; the run carries o
 with the other photos meanwhile. One that can't be done keeps its choice and is
 listed in `<reports_dir>/decisions/process-conflicts-<batch>-<time>.csv`.
 
+**Not the same photo - keep both (0.9.8, #116):** on a date or location conflict where
+the other copy was merged in as a *similar* duplicate (it is in `08-size-dup`). When
+processed, that photo comes back into its batch as a photo of its own; the keywords,
+captions, faces and rating it added to this photo are taken off again (merges made
+before 0.9.8 weren't recorded, so for those they stay - the report says so); the
+conflict closes, and the two are never matched again.
+
 **Every conflict on the page at once (0.9.7, #105):** the bar's list gives every
 conflict on the page that has no choice yet the **recommended value**, or one source
 or write-failed option, where that conflict has it. Conflicts already chosen are left

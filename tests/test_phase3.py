@@ -56,6 +56,8 @@ class FakeServers:
                 if self.path == "/health":
                     return self.send({"ok": True, "model": "fake-siglip", "device": "cuda",
                                       "gpu": {"name": "Fake GPU", "total_mb": 16000, "free_mb": 12000}, "dim": 256})
+                if self.path == "/api/tags":
+                    return self.send({"models": [{"name": "fake-vl"}]})
                 self.send({}, 404)
 
             def do_POST(self):
@@ -181,8 +183,8 @@ def test_small_photo_later_gets_a_bigger_copy(tmp_path, monkeypatch):
     cfg, stack, fake = setup(tmp_path, monkeypatch)
     try:
         img = stack / "sorted" / "images" / "s"
-        save(picture(9, size=(480, 360)), img / "small.jpg", date="2015:01:01 10:00:00")
-        save(picture(9), img / "big.jpg", date="2015:03:01 10:00:00")                  # a later batch
+        save(picture(9, size=(480, 360)), img / "small.jpg", date="2015:01:31 23:00:00")
+        save(picture(9), img / "big.jpg", date="2015:02:01 01:00:00")   # a later batch; 2 h apart = a time-zone fix
         run_phase2(cfg)
         run_phase2(cfg)
         first = run_phase3(cfg)
@@ -820,3 +822,144 @@ def test_whole_job_estimate(tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "450 photos" in out and "1.50 photos/s" in out and "about 5 min" in out
     m.close()
+
+
+@needs_exiftool
+def test_camera_photo_is_not_a_screenshot_unless_ollama_agrees(tmp_path, monkeypatch):
+    """#114"""
+    cfg, stack, fake = setup(tmp_path, monkeypatch, ollama={"category": "photo", "confidence": "high", "why": "x"})
+    try:
+        img = stack / "sorted" / "images" / "c"
+        save(picture(81, mark=(255, 0, 0)), img / "screen-ish.jpg", model="Canon EOS 5D")   # model says screenshot
+        save(picture(82, mark=(255, 0, 0)), img / "chat.jpg", model="")                     # a real screenshot
+        run_phase2(cfg)
+        res = run_phase3(cfg)
+        assert res["stats"]["camera-kept-as-photo"] == 1 and res["stats"]["excluded:06-screenshot"] == 1
+        assert fake.calls["ollama"] == 1                                    # asked about the camera photo only
+    finally:
+        fake.close()
+
+
+@needs_exiftool
+def test_bad_photo_doesnt_stop_the_run_and_rerun_makes_no_second_cards(tmp_path, monkeypatch):
+    """#113 one photo failing is recorded and the run carries on; #117 a batch run again after a stop doesn't
+    make second cards; damaged EXIF: the picture is used as stored."""
+    from imagepipe.phase3 import run as p3run
+    from PIL import ImageOps
+
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    try:
+        img = stack / "sorted" / "images" / "b"
+        save(picture(91), img / "ok.jpg")
+        save(picture(92), img / "bad.jpg", date="2015:06:14 11:00:00")
+        save(picture(93, mark=(255, 0, 0)), img / "tagged.jpg", model="")
+        exif_set(img / "tagged.jpg", "-XMP-dc:Subject=Holidays")            # a screenshot with your work: review
+        run_phase2(cfg)
+        real = p3run.Phase3.classify
+
+        def classify(self, r, md):
+            if Path(self.original_path(r["id"]) or "").name == "bad.jpg":
+                raise TypeError("bad operand type for abs(): 'str'")
+            return real(self, r, md)
+
+        monkeypatch.setattr(p3run.Phase3, "classify", classify)
+        res = run_phase3(cfg)
+        assert res["status"] == "finished" and res["stats"]["error"] == 1 and res["stats"]["kept"] == 1
+        assert res["stats"]["review:06-screenshot"] == 1
+        m = Manifest(cfg.manifest, cfg.tz)
+        m.db.execute("DELETE FROM p3_batches")                               # as if the batch had stopped
+        m.db.commit()
+        m.close()
+        again = run_phase3(cfg)
+        assert again["stats"]["already-waiting-review"] == 1 and "review:06-screenshot" not in again["stats"]
+        assert list_reviews(cfg, "pending")["total"] == 1
+        monkeypatch.setattr(ImageOps, "exif_transpose", lambda im: (_ for _ in ()).throw(TypeError("bad EXIF")))
+        assert max(ft.load(str(next(stack.rglob("*.jpg"))), 64).size) <= 64     # used as stored
+    finally:
+        fake.close()
+
+
+@needs_exiftool
+def test_ollama_down_waits_then_stops_cleanly(tmp_path, monkeypatch):
+    """#115"""
+    from imagepipe.phase3 import run as p3run
+    from imagepipe.tools import OllamaTool
+
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    cfg.tools.ollama = OllamaTool(url="http://127.0.0.1:9", model="fake-vl")   # nothing listens there
+    cfg.phase3.service_wait_minutes = 0
+    monkeypatch.setattr(p3run.Phase3, "WAIT_STEP", 0)
+    try:
+        save(picture(95), stack / "sorted" / "images" / "o" / "a.jpg")
+        run_phase2(cfg)
+        res = run_phase3(cfg)
+        assert res["status"] == "stopped" and res["batches"] == [] and Path(res["report"]).exists()
+    finally:
+        fake.close()
+
+
+@needs_exiftool
+def test_dates_differ_confirm_first_and_not_the_same_photo(tmp_path, monkeypatch):
+    """#116: copies that disagree on the date aren't merged automatically - the card carries both dates and the
+    date picked is used; an older merge can be undone from its conflict card ('not the same photo')."""
+    from imagepipe.phase2 import meta
+    from imagepipe.phase3 import decisions
+    from imagepipe.phase3.run import review_actor
+
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    try:
+        img = stack / "sorted" / "images" / "d"
+        save(picture(101), img / "a.jpg", date="2008:08:30 19:21:51")
+        save(picture(101).resize((1100, 825)), img / "b.jpg", date="2008:08:30 19:07:12")   # same scene, 14.7 min
+        save(picture(102), img / "c.jpg", date="2008:08:30 20:00:00")
+        save(picture(103), img / "d.jpg", date="2008:08:30 20:30:00")
+        exif_set(img / "d.jpg", "-XMP-dc:Subject=Fireworks")
+        run_phase2(cfg)
+        res = run_phase3(cfg)
+        assert res["stats"]["auto-held:dates-differ"] == 1 and "excluded:08-size-dup" not in res["stats"]
+        card = next(i for i in list_reviews(cfg, "pending")["items"] if i["kind"] in ("duplicate", "crop"))
+        assert card["detail"]["held"].startswith("dates taken differ") and len(card["detail"]["when"]) == 2
+        decisions.save(cfg, "reviews", [{"id": card["id"], "choice": "accept", "date_from": card["file"]["id"]}])
+        assert decisions.process(cfg, "reviews")["done"] == 1
+        m = Manifest(cfg.manifest, cfg.tz)
+        assert m.db.execute("SELECT COUNT(*) FROM conflicts WHERE status='pending'").fetchone()[0] == 0
+        kept = m.db.execute("SELECT date_taken FROM files WHERE id=?", (card["other"]["id"],)).fetchone()[0]
+        assert "19:07:12" in kept                                           # the picked copy's date
+        ids = {Path(r[1]).name: r[0] for r in m.db.execute("SELECT id, original_path FROM copies WHERE role='original'")}
+        m.close()
+        # an older-style merge: c merged into d by hand, raising a date conflict - then "not the same photo"
+        p = review_actor(cfg)
+        c_row = next(p.row(i) for n, i in ids.items() if n == "c.jpg")
+        d_row = next(p.row(i) for n, i in ids.items() if n == "d.jpg")
+        exif_set(Path(c_row["current_path"]), "-XMP-dc:Subject=Party")
+        p.apply_duplicate(d_row, meta.read_meta(p.tools.r, d_row["current_path"]), c_row,
+                          meta.read_meta(p.tools.r, c_row["current_path"]), 95.0)
+        p.m.db.commit()
+        p.close()
+        conf = next(r for r in decisions_listing(cfg) if r["notsame"])
+        decisions.save(cfg, "conflicts", [{"id": conf["id"], "choice": "notsame"}])
+        assert decisions.process(cfg, "conflicts")["done"] == 1
+        m = Manifest(cfg.manifest, cfg.tz)
+        c_now = m.db.execute("SELECT status FROM files WHERE id=?", (c_row["id"],)).fetchone()[0]
+        pair = m.db.execute("SELECT 1 FROM not_same").fetchone()
+        d_path = m.db.execute("SELECT current_path FROM files WHERE id=?", (d_row["id"],)).fetchone()[0]
+        m.close()
+        assert c_now == "processed" and pair
+        from imagepipe.exiftool import ExifTool
+
+        et = ExifTool(read=True)
+        subj = et.read(d_path, ("-XMP-dc:Subject",)).get("Subject")
+        et.close()
+        assert subj in ("Fireworks", ["Fireworks"])                         # "Party" taken off again
+    finally:
+        fake.close()
+
+
+def decisions_listing(cfg):
+    from imagepipe.phase2 import conflicts as cf
+
+    m = Manifest(cfg.manifest, cfg.tz)
+    try:
+        return cf.listing(m.db, "pending", limit=50)["rows"]
+    finally:
+        m.close()
