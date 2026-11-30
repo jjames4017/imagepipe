@@ -131,6 +131,11 @@ as `pending-conflict` until every conflict for it is resolved; the run carries o
 with the other photos meanwhile. One that can't be done keeps its choice and is
 listed in `<reports_dir>/decisions/process-conflicts-<batch>-<time>.csv`.
 
+**Every conflict on the page at once (0.9.7, #105):** the bar's list gives every
+conflict on the page that has no choice yet the **recommended value**, or one source
+or write-failed option, where that conflict has it. Conflicts already chosen are left
+alone; any can still be changed before **Process batch**.
+
 **Write failed** cards (filter: *write failed*) are photos whose ID couldn't be
 written. Each shows why and exiftool's message, and the options **Exclude**,
 **Mark corrupt**, **Convert to PNG and continue** (BMP, TIFF, single-frame GIF),

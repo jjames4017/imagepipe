@@ -73,6 +73,11 @@ class FakeServers:
                         logits.append([8.0 if c == kind else 0.0 for c, _t in ft.LABELS] +
                                       [album] * len(ft.ALBUM_LABELS))
                     return self.send({"embeddings": embs, "logits": logits})
+                if self.path == "/api/generate" and "bbox_2d" in data.get("prompt", ""):  # photo boxes (#109)
+                    fake.calls["boxes"] = fake.calls.get("boxes", 0) + 1
+                    return self.send({"response": json.dumps({"photos": [
+                        {"bbox_2d": [0, 0, 480, 480]}, {"bbox_2d": [520, 0, 1000, 480]},
+                        {"bbox_2d": [0, 520, 480, 1000]}]})})
                 if self.path == "/api/generate" and "SEVERAL separate photographs" in data.get("prompt", ""):
                     fake.calls["album"] += 1
                     return self.send({"response": json.dumps({"photos": album_photos or 1, "why": "fake"})})
@@ -649,7 +654,7 @@ def test_clashing_choices_are_listed():
     cls = {"id": 11, "kind": "classify", "file_id": 2, "other_id": None, "choice": "accept"}  # moves 2
     ok = {"id": 12, "kind": "classify", "file_id": 3, "other_id": None, "choice": "reject"}
     out = clashes(db, [dup, cls, ok])
-    assert out == [{"file_id": 2, "pipeline_id": "IPB", "cards": [10, 11],
+    assert out == [{"file_id": 2, "pipeline_id": "IPB", "cards": [10, 11], "pages": [None, None],
                     "why": "moved by one card and kept as the better copy by another"}]
     assert clashes(db, [dup, dict(cls, choice="reject"), ok]) == []
     swap = {"id": 13, "kind": "crop", "file_id": 3, "other_id": 1, "choice": "swap"}          # moves 1 too
@@ -665,3 +670,153 @@ def test_safety_net_only_for_a_photo_on_a_paper_page():
     assert paper_page({"width": 2550, "height": 3300})                 # Letter at 300 dpi
     assert not paper_page({"width": 4032, "height": 3024})             # a phone photo
     assert not paper_page({"width": 1240, "height": 1754})             # A4 shape, too small for a page scan
+
+
+def _add_review(m, kind, file_id, other_id=None, proposal="08-size-dup", batch="2015-06", detail=None):
+    from imagepipe.phase3.run import p3_schema
+
+    p3_schema(m.db)
+    cur = m.db.execute("INSERT INTO reviews (kind, file_id, other_id, proposal, detail, auto, dry, status, batch, "
+                       "created_at) VALUES (?, ?, ?, ?, ?, 0, 0, 'pending', ?, ?)",
+                       (kind, file_id, other_id, proposal, json.dumps(detail or {"sim": 95.0}), batch, m.now()))
+    m.db.commit()
+    return cur.lastrowid
+
+
+@needs_exiftool
+def test_group_card_corrupt_and_closing_stale_cards(tmp_path, monkeypatch):
+    """#108 three linked photos are one group card; #106 Corrupt; #111 cards with nothing left to do close;
+    #110 excluded names without a double ID."""
+    from imagepipe.phase3 import decisions
+
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    try:
+        img = stack / "sorted" / "images" / "g"
+        for n in range(6):
+            save(picture(40 + n), img / f"p{n}.jpg", date=f"2015:06:14 1{n}:00:00")
+        run_phase2(cfg)
+        m = Manifest(cfg.manifest, cfg.tz)
+        ids = [r[0] for r in m.db.execute("SELECT id FROM files WHERE status='processed' ORDER BY rel_path")]
+        f0, f1, f2, f3, f4, f5 = ids
+        a = _add_review(m, "duplicate", f0, f1)            # f0 -> f1
+        b = _add_review(m, "crop", f1, f2)                 # f1 -> f2: with a, a group of 3 photos
+        c = _add_review(m, "classify", f3, proposal="06-screenshot")
+        d = _add_review(m, "classify", f0, proposal="06-screenshot")    # keep it - but the group moves f0
+        e = _add_review(m, "duplicate", f4, f5)                          # a pair: stays an ordinary card
+        m.close()
+        listing = list_reviews(cfg, "pending")
+        kinds = [(i["type"], i["kind"]) for i in listing["items"]]
+        assert ("group", "group") in kinds and listing["total"] == 4      # group + c + d + e
+        grp = next(i for i in listing["items"] if i["type"] == "group")
+        assert sorted(grp["cards"]) == sorted([a, b]) and len(grp["photos"]) == 3 and grp["recommended"] == f2
+        with pytest.raises(ValueError, match="kept photo"):
+            decisions.save(cfg, "reviews", [{"group": grp["cards"], "keep": [f3]}])
+        decisions.save(cfg, "reviews", [{"group": grp["cards"], "keep": [f2]},
+                                        {"id": c, "choice": "corrupt"}, {"id": d, "choice": "reject"},
+                                        {"id": e, "choice": "swap"}])
+        st = decisions.status(cfg, "reviews", "2015-06")
+        assert (st["total"], st["undecided"], st["clashes"]) == (4, 0, [])    # the group isn't a clash with itself
+        # a card whose keeper is gone before processing can never be done: closed with the reason
+        m = Manifest(cfg.manifest, cfg.tz)
+        m.db.execute("UPDATE files SET status='excluded' WHERE id=?", (f4,))
+        m.db.commit()
+        m.close()
+        res = decisions.process(cfg, "reviews", "2015-06")
+        assert res["failed"] == 0 and res["closed"] == 1
+        m = Manifest(cfg.manifest, cfg.tz)
+        st = {r[0]: (r[1], r[2]) for r in m.db.execute("SELECT id, status, note FROM reviews")}
+        files = {r[0]: (r[1], r[2], r[3]) for r in m.db.execute("SELECT id, status, excluded_reason, current_path FROM files")}
+        m.close()
+        assert st[a][0] == st[b][0] == "grouped" and st[c][0] == "corrupt"
+        assert st[d] == ("rejected", "nothing to do - the photo was already moved by another card")
+        assert st[e][0] == "closed" and "already moved" in st[e][1]
+        assert files[f0][1].startswith("08-size-dup") and files[f1][1].startswith("08-size-dup")
+        assert files[f2][0] in ("processed", "pending-conflict") and files[f3][1].startswith("10-corrupt")
+        name = Path(files[f3][2]).name                                     # #110: <ID>.jpg, not <ID>_<ID>.jpg
+        assert name.count("IP") == 1 and name.endswith(".jpg")
+    finally:
+        fake.close()
+
+
+@needs_exiftool
+def test_tidy_excluded_names(tmp_path, monkeypatch):
+    from imagepipe.phase2.run import EXCLUDED_COLUMNS, tidy_excluded_names
+
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    try:
+        img = stack / "sorted" / "images" / "t"
+        save(picture(70), img / "a.jpg")
+        run_phase2(cfg)
+        m = Manifest(cfg.manifest, cfg.tz)
+        fid, pid, path = m.db.execute("SELECT id, pipeline_id, current_path FROM files WHERE status='processed'").fetchone()
+        dest = stack / "sorted" / "excluded" / "08-size-dup" / f"{pid}_{pid}.jpg"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        Path(path).rename(dest)
+        m.db.execute("UPDATE files SET status='excluded', current_path=? WHERE id=?", (str(dest), fid))
+        m.db.commit()
+        m.close()
+        csvf = cfg.reports_dir / "excluded.csv"
+        with open(csvf, "w", newline="") as fh:
+            import csv as _csv
+
+            w = _csv.DictWriter(fh, fieldnames=EXCLUDED_COLUMNS)
+            w.writeheader()
+            w.writerow({"pipeline_id": pid, "excluded_path": str(dest), "reason": "08-size-dup"})
+        dry = tidy_excluded_names(cfg, dry_run=True)
+        assert dry["found"] == 1 and dest.exists()
+        real = tidy_excluded_names(cfg)
+        assert real["renamed"] == 1 and not dest.exists() and dest.with_name(f"{pid}.jpg").exists()
+        assert f"{pid}.jpg" in csvf.read_text() and f"{pid}_{pid}" not in csvf.read_text()
+        m = Manifest(cfg.manifest, cfg.tz)
+        assert m.db.execute("SELECT current_path FROM files WHERE id=?", (fid,)).fetchone()[0].endswith(f"/{pid}.jpg")
+        m.close()
+    finally:
+        fake.close()
+
+
+@needs_exiftool
+def test_album_page_boxes_from_ollama(tmp_path, monkeypatch, fake_scansplitter):
+    """#109: Ollama's boxes replace ScanSplitter's and the page waits for approval in ScanSplitter."""
+    from imagepipe.phase3 import albums, decisions
+    from imagepipe.tools import OllamaTool, ScanSplitterTool
+
+    url, ss = fake_scansplitter
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    cfg.tools.scansplitter = ScanSplitterTool(url=url)
+    try:
+        save(album_page(9), stack / "sorted" / "images" / "albums" / "page.jpg", model="Perfection V600")
+        run_phase2(cfg)
+        run_phase3(cfg)
+        cfg.tools.ollama = OllamaTool(url=fake.url, model="fake-vl")
+        it = list_reviews(cfg, "pending")["items"][0]
+        decisions.save(cfg, "reviews", [{"id": it["id"], "choice": "scansplitter"}])
+        assert decisions.process(cfg, "reviews")["done"] == 1
+        scan = next(iter(ss.projects.values()))["scans"][0]
+        assert len(scan["boxes"]) == 3 and scan["status"] != "approved" and fake.calls["boxes"] == 1
+        assert scan["boxes"][1]["x"] == 520 and scan["boxes"][1]["width"] == 480     # 1000x1000 fake scan
+        m = Manifest(cfg.manifest, cfg.tz)
+        row = m.db.execute("SELECT ollama_photos, ss_photos, note FROM album_splits").fetchone()
+        m.close()
+        assert row[0] == 3 and row[1] == 2 and "boxes set by Ollama" in row[2]
+        scan["status"] = "approved"
+        assert albums.run_fetch(cfg).get("photos-written") == 3
+    finally:
+        fake.close()
+
+
+def test_whole_job_estimate(tmp_path, capsys, monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    from imagepipe import jobeta
+
+    m = Manifest(tmp_path / "m.db", ZoneInfo("Australia/Brisbane"))
+    e = jobeta.JobETA(m, "phase3", "phase 3", [("a", 100), ("b", 50)])
+    assert "No earlier phase 3 run" in capsys.readouterr().out
+    e.start = jobeta.time.monotonic() - 100
+    e.batch_done(100, "a")
+    e.batch_done(50, "b")
+    e.close()                                   # 150 photos in 100 s -> 1.5 photos/s remembered
+    jobeta.JobETA(m, "phase3", "phase 3", [("c", 300), ("d", 150)])
+    out = capsys.readouterr().out
+    assert "450 photos" in out and "1.50 photos/s" in out and "about 5 min" in out
+    m.close()

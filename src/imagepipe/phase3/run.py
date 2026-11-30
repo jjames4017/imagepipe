@@ -81,11 +81,17 @@ CREATE INDEX IF NOT EXISTS idx_reviews_file ON reviews (file_id);
 """
 DEST = {"screenshot": "06-screenshot", "meme": "07-meme-graphic"}
 # what you can choose for each kind of review card (0.9.6: choices are saved, then processed per batch)
-CHOICES = {"classify": ("accept", "reject"), "small": ("accept", "reject"),
-           "duplicate": ("accept", "swap", "reject"), "crop": ("accept", "swap", "reject"),
-           "album": ("scansplitter", "document", "ignore")}
+CHOICES = {"classify": ("accept", "reject", "corrupt"), "small": ("accept", "reject", "corrupt"),
+           "duplicate": ("accept", "swap", "reject", "corrupt", "group"),
+           "crop": ("accept", "swap", "reject", "corrupt", "group"),
+           "album": ("scansplitter", "document", "ignore", "corrupt")}
 DONE_STATUS = {"accept": "accepted", "swap": "swapped", "reject": "rejected", "document": "document",
-               "ignore": "ignored", "scansplitter": "splitting"}
+               "ignore": "ignored", "scansplitter": "splitting", "corrupt": "corrupt", "group": "grouped"}
+KEEP_ONLY = ("reject", "ignore")  # choices that move nothing
+
+
+class Stale(ValueError):
+    """The card's choice can't be done any more (a photo it needs was moved meanwhile): the card is closed (#111)."""
 
 
 def p3_schema(db) -> None:
@@ -93,6 +99,10 @@ def p3_schema(db) -> None:
 
     db.executescript(P3_SCHEMA)
     ensure_choice_columns(db)
+    have = {r[1] for r in db.execute("PRAGMA table_info(reviews)")}
+    for col in ("note", "group_keep"):  # 0.9.7: why a card was closed (#111); a group card's kept photos (#108)
+        if col not in have:
+            db.execute(f"ALTER TABLE reviews ADD COLUMN {col} TEXT")
 BURST_SECONDS = 5
 PAGE_HOLDS_PHOTO = 0.7  # a crop covering less than this share of the bigger image: a photo on a page scan (#103)
 CROP_CHECKS = 3  # most similar 'same scene, different hash' candidates checked for a crop, per photo
@@ -634,12 +644,19 @@ class Phase3(Phase2):
         out_dir.mkdir(parents=True, exist_ok=True)
         report = out_dir / ("decisions-dry-run.csv" if self.dry else "decisions.csv")
         rows_out: list = []
+        eta = None
         try:
             waiting = [batch] if batch else self.waiting_batches()
             if count is not None:
                 waiting = waiting[:count]
             if not waiting:
                 say("No batch waiting for phase 3 (phase 2 finishes batches first).")
+            from imagepipe.jobeta import JobETA
+
+            sizes = {b: self.m.db.execute("SELECT COUNT(*) FROM files WHERE batch=? AND status IN ('processed', "
+                                          "'pending-conflict')", (b,)).fetchone()[0] for b in waiting}
+            eta = JobETA(self.m, "phase3-dry" if self.dry else "phase3", "phase 3", [(b, sizes[b]) for b in waiting]) \
+                if waiting else None
             for n, b in enumerate(waiting, 1):
                 say(f"=== Phase 3 batch {n} of {len(waiting)}{' (dry run - nothing moves)' if self.dry else ''} ===")
                 self.batch_run(b, done, rows_out)
@@ -652,10 +669,13 @@ class Phase3(Phase2):
                                       "ON CONFLICT(name) DO UPDATE SET status='done', done_at=excluded.done_at",
                                       (b, self.m.now()))
                 self.m.db.commit()
+                eta.batch_done(sizes[b], b)
         except KeyboardInterrupt:
             status = "interrupted"
             say("Stopped. Everything decided so far is kept; the next run carries on with the same batch.")
         finally:
+            if eta is not None:
+                eta.close()
             self.m.db.commit()
             with open(report, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
@@ -692,6 +712,81 @@ def review_where(which: str, batch: str = "", undecided: bool = False) -> tuple[
     return " AND ".join(where), params
 
 
+GROUP_MIN = 3  # duplicate/crop cards linking this many photos or more are shown as one group card (#108)
+
+
+def link_groups(rows) -> list[list]:
+    """Duplicate/crop cards joined by shared photos: lists of cards, each list linking GROUP_MIN photos or more."""
+    parent: dict[int, int] = {}
+
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    dup = [r for r in rows if r["kind"] in ("duplicate", "crop") and r["other_id"]]
+    for r in dup:
+        parent[find(r["file_id"])] = find(r["other_id"])
+    by_root: dict[int, list] = {}
+    for r in dup:
+        by_root.setdefault(find(r["file_id"]), []).append(r)
+    out = []
+    for cards in by_root.values():
+        photos = {c["file_id"] for c in cards} | {c["other_id"] for c in cards}
+        if len(photos) >= GROUP_MIN:
+            out.append(sorted(cards, key=lambda c: c["id"]))
+    return out
+
+
+def group_photos(cards) -> list[int]:
+    seen: list[int] = []
+    for c in cards:
+        for fid in (c["other_id"], c["file_id"]):
+            if fid not in seen:
+                seen.append(fid)
+    return seen
+
+
+def group_recommended(db, cards) -> int:
+    """The photo ImagePipe would keep for a group: one that no card would move (each card's 'kept' copy is its
+    recommendation), the biggest of those; else the biggest photo."""
+    photos = group_photos(cards)
+    moved = {c["file_id"] for c in cards}
+    sinks = [f for f in photos if f not in moved] or photos
+
+    def pixels(fid):
+        r = db.execute("SELECT width, height FROM files WHERE id=?", (fid,)).fetchone()
+        return (r[0] or 0) * (r[1] or 0) if r else 0
+
+    return max(sinks, key=lambda f: (pixels(f), -photos.index(f)))
+
+
+def review_items(db, which: str = "pending", batch: str = "", undecided: bool = False) -> list[dict]:
+    """The Review tab's list in order: one entry per card, except duplicate/crop cards linking 3 or more photos,
+    which are one group entry where the first of them stands (#108). undecided: only entries still to choose."""
+    where, params = review_where(which, batch)
+    rows = db.execute(f"SELECT * FROM reviews WHERE {where} ORDER BY kind, id", params).fetchall()
+    groups = link_groups(rows) if which == "pending" else []
+    first = {g[0]["id"]: g for g in groups}
+    member = {c["id"] for g in groups for c in g}
+    items = []
+    for r in rows:
+        if r["id"] in first:
+            items.append({"type": "group", "rows": first[r["id"]]})
+        elif r["id"] not in member:
+            items.append({"type": "card", "rows": [r]})
+    if undecided and which == "pending":
+        items = [it for it in items if any(not c["choice"] for c in it["rows"])]
+    return items
+
+
+def _file(db, fid):
+    r = db.execute("SELECT id, pipeline_id, current_path, width, height, status FROM files WHERE id=?",
+                   (fid,)).fetchone() if fid else None
+    return dict(r) if r else None
+
+
 def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0, batch: str = "",
                  undecided: bool = False) -> dict:
     from imagepipe.manifest import Manifest
@@ -699,21 +794,29 @@ def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0,
     m = Manifest(cfg.manifest, cfg.tz)
     try:
         p3_schema(m.db)
-        where, params = review_where(which, batch, undecided)
-        total = m.db.execute(f"SELECT COUNT(*) FROM reviews WHERE {where}", params).fetchone()[0]
+        items = review_items(m.db, which, batch, undecided)
         out = []
-        for rv in m.db.execute(f"SELECT * FROM reviews WHERE {where} ORDER BY kind, id LIMIT ? OFFSET ?",
-                               (*params, limit, offset)):
-            f = m.db.execute("SELECT id, pipeline_id, current_path, width, height, status FROM files WHERE id=?",
-                             (rv["file_id"],)).fetchone()
-            o = m.db.execute("SELECT id, pipeline_id, current_path, width, height, status FROM files WHERE id=?",
-                             (rv["other_id"],)).fetchone() if rv["other_id"] else None
-            out.append({"id": rv["id"], "kind": rv["kind"], "proposal": rv["proposal"], "auto": bool(rv["auto"]),
-                        "dry": bool(rv["dry"]), "status": rv["status"], "batch": rv["batch"],
-                        "choice": rv["choice"], "decided_at": rv["decided_at"],
+        for it in items[offset:offset + limit]:
+            if it["type"] == "group":
+                cards = it["rows"]
+                keeps = {c["group_keep"] for c in cards if c["choice"] == "group"}
+                chosen = json.loads(keeps.pop()) if len(keeps) == 1 and all(c["choice"] == "group" for c in cards) \
+                    else None
+                out.append({"type": "group", "id": cards[0]["id"], "kind": "group", "batch": cards[0]["batch"],
+                            "status": "pending", "dry": False, "cards": [c["id"] for c in cards],
+                            "kinds": sorted({c["kind"] for c in cards}),
+                            "photos": [_file(m.db, f) for f in group_photos(cards)],
+                            "recommended": group_recommended(m.db, cards), "keep": chosen,
+                            "details": [{"card": c["id"], "move": c["file_id"], "keep": c["other_id"],
+                                         "kind": c["kind"], **json.loads(c["detail"] or "{}")} for c in cards]})
+                continue
+            rv = it["rows"][0]
+            out.append({"type": "card", "id": rv["id"], "kind": rv["kind"], "proposal": rv["proposal"],
+                        "auto": bool(rv["auto"]), "dry": bool(rv["dry"]), "status": rv["status"], "batch": rv["batch"],
+                        "choice": rv["choice"], "decided_at": rv["decided_at"], "note": rv["note"],
                         "detail": json.loads(rv["detail"] or "{}"),
-                        "file": dict(f) if f else None, "other": dict(o) if o else None})
-        return {"total": total, "items": out}
+                        "file": _file(m.db, rv["file_id"]), "other": _file(m.db, rv["other_id"])})
+        return {"total": len(items), "items": out}
     finally:
         m.close()
 
@@ -731,19 +834,28 @@ def review_actor(cfg) -> Phase3:
 
 
 def apply_review(p: Phase3, rv, action: str) -> str:
-    """Do what was chosen for one pending review card (not 'scansplitter' - those go out per batch, see albums).
-    Raises ValueError when it can't be done; nothing is changed then."""
+    """Do what was chosen for one pending review card (not 'scansplitter' - those go out per batch, see albums -
+    and not 'group' - see decisions). Raises ValueError when it can't be done and nothing was changed; Stale when it
+    can never be done (the card is closed then, with the reason)."""
     if action not in CHOICES.get(rv["kind"], ()):
         raise ValueError(f"'{action}' isn't a choice for a {rv['kind']} card")
-    if action == "scansplitter":
-        raise ValueError("album pages for ScanSplitter are sent with the batch")
+    if action in ("scansplitter", "group"):
+        raise ValueError("album pages for ScanSplitter and group cards are done with the batch")
     if rv["status"] != "pending":
         raise ValueError("That review isn't waiting any more")
     f = p.row(rv["file_id"])
-    if f is None or f["status"] == "excluded":
-        raise ValueError("The photo has already been moved")
+    gone = f is None or f["status"] == "excluded"
+    if gone and action in KEEP_ONLY:  # nothing to do: another card moved the photo already (#111)
+        close_review(p, rv, action, note="nothing to do - the photo was already moved by another card")
+        return "nothing to do - the photo was already moved by another card"
+    if gone:
+        raise Stale("the photo was already moved by another card")
     msg = "kept where it is"
-    if action == "accept":
+    if action == "corrupt":  # the whole file is corrupt (#106)
+        p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='album-page'", (f["id"],))
+        p.exclude(f, "10-corrupt", "marked corrupt on the Review tab")
+        msg = "moved to 10-corrupt"
+    elif action == "accept":
         if rv["kind"] == "classify":
             d, reason = p.dest_dir(rv["proposal"])
             p.exclude(f, reason, "accepted on the Review tab", dest_dir=d)
@@ -751,7 +863,7 @@ def apply_review(p: Phase3, rv, action: str) -> str:
         elif rv["kind"] in ("duplicate", "crop"):
             keep = p.row(rv["other_id"])
             if keep is None or keep["status"] == "excluded":
-                raise ValueError("The copy that would be kept has been moved meanwhile")
+                raise Stale("the copy that would be kept was already moved by another card")
             det = json.loads(rv["detail"] or "{}")
             p.apply_duplicate(keep, meta.read_meta(p.tools.r, keep["current_path"]), f,
                               meta.read_meta(p.tools.r, f["current_path"]), float(det.get("sim") or 0))
@@ -762,7 +874,7 @@ def apply_review(p: Phase3, rv, action: str) -> str:
     elif action == "swap":  # duplicates/crops: keep the other copy instead (#94)
         lose = p.row(rv["other_id"])
         if lose is None or lose["status"] == "excluded":
-            raise ValueError("The other copy has been moved meanwhile")
+            raise Stale("the other copy was already moved by another card")
         det = json.loads(rv["detail"] or "{}")
         p.apply_duplicate(f, meta.read_meta(p.tools.r, f["current_path"]), lose,
                           meta.read_meta(p.tools.r, lose["current_path"]), float(det.get("sim") or 0))
@@ -780,9 +892,9 @@ def apply_review(p: Phase3, rv, action: str) -> str:
     return msg
 
 
-def close_review(p, rv, action: str) -> None:
-    p.m.db.execute("UPDATE reviews SET status=?, decided_at=? WHERE id=?",
-                   (DONE_STATUS[action], p.m.now(), rv["id"]))
+def close_review(p, rv, action: str | None, note: str | None = None, status: str | None = None) -> None:
+    p.m.db.execute("UPDATE reviews SET status=?, decided_at=?, note=? WHERE id=?",
+                   (status or DONE_STATUS[action], p.m.now(), note, rv["id"]))
     if not p.m.db.execute("SELECT 1 FROM reviews WHERE file_id=? AND status='pending'", (rv["file_id"],)).fetchone():
         p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='review'", (rv["file_id"],))
 

@@ -12,6 +12,7 @@ waiting; the report lists it.
 from __future__ import annotations
 
 import csv
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -19,10 +20,15 @@ from imagepipe.manifest import Manifest, ensure_choice_columns
 from imagepipe.phase2 import conflicts as cf
 from imagepipe.phase3.run import (
     CHOICES,
+    Stale,
     apply_review,
     close_review,
+    group_photos,
+    group_recommended,
+    link_groups,
     p3_schema,
     review_actor,
+    review_items,
 )
 from imagepipe.progress import Progress
 from imagepipe.triage.apply import MoveError
@@ -49,21 +55,26 @@ def _check_scope(scope: str) -> None:
 
 # -- saving -----------------------------------------------------------------------------------------
 def save(cfg, scope: str, items: list[dict]) -> dict:
-    """items: [{id, choice ('' clears it), similar (conflicts: the same choice on every similar one)}]."""
+    """items: [{id, choice ('' clears it), similar (conflicts: the same choice on every similar one)}], or for a
+    review group card (#108): {group: [card ids], keep: [photo file ids] (empty clears it)}."""
     _check_scope(scope)
     m = _open(cfg)
     saved = similar = 0
     try:
         now = m.now()
         for it in items:
+            if scope == "reviews" and it.get("group"):
+                saved += _save_group(m, [int(x) for x in it["group"]], [int(x) for x in it.get("keep") or []], now)
+                continue
             rid, choice = int(it.get("id") or 0), str(it.get("choice") or "")
             if scope == "reviews":
                 rv = m.db.execute("SELECT * FROM reviews WHERE id=?", (rid,)).fetchone()
                 if rv is None or rv["status"] != "pending":
                     continue
-                if choice and choice not in CHOICES.get(rv["kind"], ()):
+                if choice == "group" or (choice and choice not in CHOICES.get(rv["kind"], ())):
                     raise ValueError(f"'{choice}' isn't a choice for a {rv['kind']} card")
-                m.db.execute("UPDATE reviews SET choice=?, choice_at=? WHERE id=?", (choice or None, now, rid))
+                m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=NULL WHERE id=?",
+                             (choice or None, now, rid))
                 saved += 1
                 continue
             c = m.db.execute("SELECT * FROM conflicts WHERE id=?", (rid,)).fetchone()
@@ -85,6 +96,22 @@ def save(cfg, scope: str, items: list[dict]) -> dict:
         m.close()
 
 
+def _save_group(m, card_ids: list[int], keep: list[int], now: str) -> int:
+    cards = [m.db.execute("SELECT * FROM reviews WHERE id=?", (i,)).fetchone() for i in card_ids]
+    cards = [c for c in cards if c is not None and c["status"] == "pending"]
+    if not cards:
+        return 0
+    if any(c["kind"] not in ("duplicate", "crop") for c in cards):
+        raise ValueError("only duplicate and crop cards make a group")
+    photos = group_photos(cards)
+    if keep and not set(keep) <= set(photos):
+        raise ValueError("a kept photo isn't in that group")
+    for c in cards:
+        m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=? WHERE id=?",
+                     ("group" if keep else None, now, json.dumps(keep) if keep else None, c["id"]))
+    return len(cards)
+
+
 # -- where things stand -------------------------------------------------------------------------------
 def _rows(db, scope: str, batch: str = "", field: str = "") -> list:
     """Pending cards in the order the tab shows them."""
@@ -100,22 +127,35 @@ def _rows(db, scope: str, batch: str = "", field: str = "") -> list:
 
 
 def status(cfg, scope: str, batch: str = "", field: str = "", page_size: int = 25) -> dict:
+    """Where a batch (or every batch) stands: entries decided, pages with entries still to choose, clashes."""
     _check_scope(scope)
     m = _open(cfg)
+    page_size = max(1, int(page_size))
     try:
-        rows = _rows(m.db, scope, batch, field)
-        page_size = max(1, int(page_size))
-        undecided_pages = sorted({i // page_size + 1 for i, r in enumerate(rows) if not r["choice"]})
-        per: dict[str, list[int]] = {}
-        for r in _rows(m.db, scope, "", field):
-            b = per.setdefault(r["batch"] or "", [0, 0])
-            b[0] += 1
-            b[1] += 1 if r["choice"] else 0
-        decided = sum(1 for r in rows if r["choice"])
-        return {"total": len(rows), "decided": decided, "undecided": len(rows) - decided,
-                "pages": (len(rows) + page_size - 1) // page_size, "undecided_pages": undecided_pages[:500],
-                "clashes": clashes(m.db, rows) if scope == "reviews" else [],
-                "batches": [{"name": k, "total": v[0], "decided": v[1]} for k, v in sorted(per.items())]}
+        if scope == "reviews":
+            items = review_items(m.db, "pending", batch)
+            done = [all(c["choice"] for c in it["rows"]) for it in items]
+            page_of = {c["id"]: i // page_size + 1 for i, it in enumerate(items) for c in it["rows"]}
+            rows = [c for it in items for c in it["rows"]]
+            per: dict[str, list[int]] = {}
+            for it in review_items(m.db, "pending"):
+                b = per.setdefault(it["rows"][0]["batch"] or "", [0, 0])
+                b[0] += 1
+                b[1] += 1 if all(c["choice"] for c in it["rows"]) else 0
+            found = clashes(m.db, rows, page_of)
+        else:
+            rows = _rows(m.db, scope, batch, field)
+            done = [bool(r["choice"]) for r in rows]
+            per = {}
+            for r in _rows(m.db, scope, "", field):
+                b = per.setdefault(r["batch"] or "", [0, 0])
+                b[0] += 1
+                b[1] += 1 if r["choice"] else 0
+            found = []
+        undecided_pages = sorted({i // page_size + 1 for i, d in enumerate(done) if not d})
+        return {"total": len(done), "decided": sum(done), "undecided": len(done) - sum(done),
+                "pages": (len(done) + page_size - 1) // page_size, "undecided_pages": undecided_pages[:500],
+                "clashes": found, "batches": [{"name": k, "total": v[0], "decided": v[1]} for k, v in sorted(per.items())]}
     finally:
         m.close()
 
@@ -123,6 +163,12 @@ def status(cfg, scope: str, batch: str = "", field: str = "", page_size: int = 2
 def effects(rv, choice: str) -> tuple[set, set]:
     """(photos the choice moves, photos it keeps as the better copy)"""
     k = rv["kind"]
+    if choice == "corrupt":
+        return {rv["file_id"]}, set()
+    if choice == "group":  # a group card: what it keeps and moves among this card's two photos (#108)
+        keep = set(json.loads(rv["group_keep"] or "[]"))
+        both = {rv["file_id"], rv["other_id"]}
+        return both - keep, both & keep
     if choice == "accept" and k in ("classify", "small"):
         return {rv["file_id"]}, set()
     if choice == "accept" and k in ("duplicate", "crop"):
@@ -134,23 +180,28 @@ def effects(rv, choice: str) -> tuple[set, set]:
     return set(), set()
 
 
-def clashes(db, rows: list) -> list[dict]:
-    """Cards whose choices can't all be done: a photo moved by two cards, or moved by one and kept by another."""
-    moves: dict[int, list[int]] = {}
-    keeps: dict[int, list[int]] = {}
+def clashes(db, rows: list, page_of: dict | None = None) -> list[dict]:
+    """Cards whose choices can't all be done: a photo moved by two cards, or moved by one and kept by another.
+    A group card counts once, whichever of its cards name the photo. page_of: card id -> page (#9: links)."""
+    leader = {c["id"]: g[0]["id"] for g in link_groups([r for r in rows if r["choice"] == "group"]) for c in g}
+    moves: dict[int, set[int]] = {}
+    keeps: dict[int, set[int]] = {}
     for r in rows:
         if not r["choice"]:
             continue
+        who = leader.get(r["id"], r["id"])
         mv, kp = effects(r, r["choice"])
         for f in mv:
-            moves.setdefault(f, []).append(r["id"])
+            moves.setdefault(f, set()).add(who)
         for f in kp:
-            keeps.setdefault(f, []).append(r["id"])
+            keeps.setdefault(f, set()).add(who)
     out = []
     for f, ids in moves.items():
-        if len(ids) > 1 or f in keeps:
+        if len(ids) > 1 or keeps.get(f, set()) - ids:
             pid = db.execute("SELECT pipeline_id FROM files WHERE id=?", (f,)).fetchone()
-            out.append({"file_id": f, "pipeline_id": pid[0] if pid else None, "cards": sorted(set(ids + keeps.get(f, []))),
+            cards = sorted(ids | keeps.get(f, set()))
+            out.append({"file_id": f, "pipeline_id": pid[0] if pid else None, "cards": cards,
+                        "pages": [(page_of or {}).get(c) for c in cards],
                         "why": "moved by more than one card" if len(ids) > 1 else
                         "moved by one card and kept as the better copy by another"})
     return out
@@ -197,9 +248,10 @@ def process(cfg, scope: str, batch: str = "", field: str = "") -> dict:
         say(f"Report: {report}")
     done = sum(1 for r in rows_out if r[6] == "done")
     failed = sum(1 for r in rows_out if r[6] == "failed")
-    say(f"Done: {done:,}, couldn't be done: {failed:,}" + (" (they keep their choice - see the report)" if failed
-                                                            else ""))
-    return {"status": status_, "done": done, "failed": failed, "report": str(report)}
+    closed = sum(1 for r in rows_out if r[6] == "closed")
+    say(f"Done: {done:,}" + (f", closed with nothing left to do: {closed:,}" if closed else "") +
+        f", couldn't be done: {failed:,}" + (" (they keep their choice - see the report)" if failed else ""))
+    return {"status": status_, "done": done, "failed": failed, "closed": closed, "report": str(report)}
 
 
 def _process_conflicts(cfg, batch: str, field: str, rows_out: list) -> None:
@@ -227,68 +279,127 @@ def _process_conflicts(cfg, batch: str, field: str, rows_out: list) -> None:
         p.close()
 
 
+def _apply_group(p, cards) -> str:
+    """A group card (#108): every photo not kept is merged into the kept one ImagePipe recommends (or the first kept
+    one) and moved to 08-size-dup."""
+    from imagepipe.phase2 import meta
+
+    photos = group_photos(cards)
+    kept = [f for f in json.loads(cards[0]["group_keep"] or "[]") if f in photos]
+    if not kept:
+        raise ValueError("a group card needs at least one photo kept")
+    rec = group_recommended(p.m.db, cards)
+    target = rec if rec in kept else kept[0]
+    if p.row(target) is None or p.row(target)["status"] == "excluded":
+        raise Stale("the photo to keep was already moved by another card")
+    moved, skipped = [], 0
+    for fid in photos:
+        if fid in kept:
+            continue
+        lose = p.row(fid)
+        if lose is None or lose["status"] == "excluded":
+            skipped += 1
+            continue
+        keep = p.row(target)
+        sim = max((float(json.loads(c["detail"] or "{}").get("sim") or 0) for c in cards
+                   if fid in (c["file_id"], c["other_id"])), default=0.0)
+        p.apply_duplicate(keep, meta.read_meta(p.tools.r, keep["current_path"]), lose,
+                          meta.read_meta(p.tools.r, lose["current_path"]), sim)
+        moved.append(lose["pipeline_id"])
+    msg = (f"kept {', '.join(p.row(f)['pipeline_id'] for f in kept)}; {len(moved)} merged into "
+           f"{p.row(target)['pipeline_id']} and moved to 08-size-dup") + \
+        (f"; {skipped} already moved by another card" if skipped else "")
+    for c in cards:
+        close_review(p, c, "group", note=msg[:300])
+    return msg
+
+
 def _process_reviews(cfg, batch: str, rows_out: list) -> None:
     from imagepipe.phase3.albums import Albums
     from imagepipe.scansplitter import ScanSplitterDown
 
     p = review_actor(cfg)
     p.run_id = p.m.start_run("review-process", batch or None)
+
+    def out(rv, f, choice, result, msg):
+        rows_out.append([rv["id"], rv["kind"], rv["batch"], f["pipeline_id"] if f else "",
+                         f["current_path"] if f else "", choice, result, str(msg)[:300]])
+
     try:
-        todo = sorted(_rows(p.m.db, "reviews", batch),
+        rows = _rows(p.m.db, "reviews", batch)
+        groups = link_groups([r for r in rows if r["choice"] == "group"])
+        in_group = {c["id"] for g in groups for c in g}
+        todo = sorted((r for r in rows if r["id"] not in in_group),
                       key=lambda r: (ALBUM_LAST.get(r["choice"], 0) if r["kind"] == "album" else 0, r["kind"], r["id"]))
-        to_send = []
-        with Progress(f"Review choices {batch or 'all batches'}", total=len(todo)) as prog:
-            for rv in todo:
-                f = p.row(rv["file_id"])
-                name = Path(f["current_path"] or "").name if f else str(rv["id"])
-                if rv["choice"] == "scansplitter":
-                    to_send.append((rv, f))
-                    continue
-                prog.update(extra=name)
+        to_send = [r for r in todo if r["choice"] == "scansplitter"]
+        todo = [r for r in todo if r["choice"] != "scansplitter"]
+        with Progress(f"Review choices {batch or 'all batches'}", total=len(todo) + len(groups)) as prog:
+            for g in groups:
+                f = p.row(g[0]["file_id"])
+                prog.update(extra=f"group of {len(group_photos(g))} photos")
                 try:
-                    msg = apply_review(p, rv, rv["choice"])
+                    msg, result = _apply_group(p, g), "done"
                     p.m.db.commit()
-                    ok = True
+                except Stale as exc:
+                    p.m.db.rollback()
+                    for c in g:
+                        close_review(p, c, None, note=str(exc), status="closed")
+                    p.m.db.commit()
+                    msg, result = f"closed - {exc}", "closed"
                 except (ValueError, OSError, MoveError) as exc:
                     p.m.db.rollback()
-                    ok, msg = False, str(exc)
-                rows_out.append([rv["id"], rv["kind"], rv["batch"], f["pipeline_id"] if f else "",
-                                 f["current_path"] if f else "", rv["choice"], "done" if ok else "failed", msg[:300]])
-            if to_send:
-                say(f"Sending {len(to_send):,} album page(s) to ScanSplitter")
-                a = Albums(p)
-                ready = []
-                for rv, f in to_send:
-                    if f is None or f["status"] == "excluded":
-                        rows_out.append([rv["id"], rv["kind"], rv["batch"], f["pipeline_id"] if f else "",
-                                         f["current_path"] if f else "", rv["choice"], "failed",
-                                         "The page has already been moved"])
-                        prog.update()
-                    else:
-                        ready.append((rv, f))
+                    msg, result = str(exc), "failed"
+                for c in g:
+                    out(c, p.row(c["file_id"]), "group", result, msg)
+            for rv in todo:
+                f = p.row(rv["file_id"])
+                prog.update(extra=Path(f["current_path"] or "").name if f else str(rv["id"]))
                 try:
-                    results = a.send(ready, prog)
+                    msg, result = apply_review(p, rv, rv["choice"]), "done"
+                    p.m.db.commit()
+                except Stale as exc:  # can never be done now: closed with the reason (#111)
+                    p.m.db.rollback()
+                    close_review(p, rv, None, note=str(exc), status="closed")
+                    p.m.db.commit()
+                    msg, result = f"closed - {exc}", "closed"
+                except (ValueError, OSError, MoveError) as exc:
+                    p.m.db.rollback()
+                    msg, result = str(exc), "failed"
+                out(rv, f, rv["choice"], result, msg)
+        if to_send:
+            say(f"Sending {len(to_send):,} album page(s) to ScanSplitter")
+            a = Albums(p)
+            ready = []
+            for rv in to_send:
+                f = p.row(rv["file_id"])
+                if f is None or f["status"] == "excluded":
+                    close_review(p, rv, None, note="the page was already moved", status="closed")
+                    p.m.db.commit()
+                    out(rv, f, "scansplitter", "closed", "closed - the page was already moved")
+                else:
+                    ready.append((rv, f))
+            results: list = []
+            with Progress("Album pages to ScanSplitter", total=len(ready), unit="pages") as sprog:  # (#8)
+                try:
+                    a.send(ready, sprog, results)
                 except ScanSplitterDown as exc:
-                    results = []
+                    sent = {r for r, _ok, _m in results}
                     for rv, f in ready:
-                        rows_out.append([rv["id"], rv["kind"], rv["batch"], f["pipeline_id"], f["current_path"],
-                                         rv["choice"], "failed", str(exc)[:300]])
-                    prog.update(len(ready))
-                by_id = {rv["id"]: (rv, f) for rv, f in ready}
-                for rid, ok, msg in results:
-                    rv, f = by_id[rid]
-                    if ok:
-                        close_review(p, rv, "scansplitter")
-                        p.m.db.commit()
-                    rows_out.append([rv["id"], rv["kind"], rv["batch"], f["pipeline_id"], f["current_path"],
-                                     rv["choice"], "done" if ok else "failed", msg])
-                    prog.update()
-                if any(ok for _r, ok, _m in results):  # pages approved automatically: their photos now
-                    try:
-                        a.fetch(None)
-                    except ScanSplitterDown as exc:
-                        say(f"Split photos not fetched yet: {exc} (Run tab > Fetch split photos later)")
+                        if rv["id"] not in sent:
+                            out(rv, f, "scansplitter", "failed", exc)
+            by_id = {rv["id"]: (rv, f) for rv, f in ready}
+            for rid, ok, msg in results:
+                rv, f = by_id[rid]
+                if ok:
+                    close_review(p, rv, "scansplitter")
+                    p.m.db.commit()
+                out(rv, f, "scansplitter", "done" if ok else "failed", msg)
+            if any(ok for _r, ok, _m in results):  # pages approved automatically: their photos now
+                try:
+                    with Progress("Fetching split photos", total=len(results), unit="pages") as fprog:
+                        a.fetch(fprog)
+                except ScanSplitterDown as exc:
+                    say(f"Split photos not fetched yet: {exc} (Run tab > Fetch split photos later)")
         p.m.finish_run(p.run_id, "finished", {})
     finally:
         p.close()
-

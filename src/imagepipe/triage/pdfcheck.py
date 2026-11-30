@@ -37,6 +37,7 @@ from pathlib import Path
 
 from imagepipe.fspath import to_db
 from imagepipe.progress import Progress
+from imagepipe.phase3.albums import ollama_boxes, ollama_of
 from imagepipe.scansplitter import (
     MAX_PDF_PAGES,
     MAX_UPLOAD_BYTES,
@@ -559,11 +560,19 @@ class PdfChecker:
         # photo pages: approve the pages ScanSplitter is sure about, then export what's approved
         entries = []
         auto = self.approval == "auto"
+        ollama = ollama_of(self.cfg)  # 0.9.7 (#109): Ollama's photo boxes replace ScanSplitter's; you check them
+        boxed = 0
         for page_no, scan in sorted(scans.items()):
-            if auto and scan.get("boxes") and not scan.get("flags"):
+            if ollama is not None:
+                prog.set_extra(f"{pdf.name}: Ollama, page {page_no}")
+                ob = ollama_boxes(ss, ollama, project, scan["id"], scan)
+                boxed += 1 if ob["applied"] else 0
+            elif auto and scan.get("boxes") and not scan.get("flags"):
                 ss.approve(project, scan["id"])
             entries.append({"sid": scan["id"], "page": page_no, "exported": False, "files": []})
-        checks = sum(1 for s in scans.values() if s.get("flags") or not auto)
+        if boxed:
+            self.bump("pages-boxed-by-ollama", boxed)
+        checks = sum(1 for s in scans.values() if s.get("flags") or not auto or ollama is not None)
         self.save(pdf, **base, pages=count, verdict=verdict, state="waiting-review", page_detail=pages,
                   ss_project=project, ss_scans=entries, final_path=str(pdf),
                   note=f"{count - checks} page(s) approved automatically, {checks} waiting for review")

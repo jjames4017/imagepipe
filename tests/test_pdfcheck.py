@@ -87,6 +87,12 @@ class FakeSS(BaseHTTPRequestHandler):
         if m:
             proj = self.projects.get(m.group(1))
             return self._send(200, proj) if proj else self._send(404, {"detail": "no"})
+        m = re.match(r"^/api/projects/([^/]+)/scans/([^/]+)/image$", p)
+        if m:
+            scan = next(s for s in self.projects[m.group(1)]["scans"] if s["id"] == m.group(2))
+            buf = io.BytesIO()
+            Image.new("RGB", (int(scan["width"]), int(scan["height"])), (240, 240, 235)).save(buf, "JPEG")
+            return self._send(200, buf.getvalue(), "image/jpeg")
         m = re.match(r"^/api/jobs/([^/]+)$", p)
         if m:
             return self._send(200, {"job_id": m.group(1), "status": "succeeded", "progress": 100})
@@ -139,10 +145,14 @@ class FakeSS(BaseHTTPRequestHandler):
             return self._send(200, self.projects[m.group(1)])
         m = re.match(r"^/api/projects/([^/]+)/scans/([^/]+)$", self.path)
         scan = next(s for s in self.projects[m.group(1)]["scans"] if s["id"] == m.group(2))
-        scan["status"] = body["status"]
-        from datetime import datetime, timezone
+        if "boxes" in body:  # boxes set from outside (#109)
+            scan["boxes"] = body["boxes"]
+            scan["revision"] = (scan.get("revision") or 0) + 1
+        if "status" in body:
+            scan["status"] = body["status"]
+            from datetime import datetime, timezone
 
-        scan["reviewed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            scan["reviewed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self._send(200, scan)
 
     def do_DELETE(self):
@@ -329,6 +339,26 @@ def test_approval_review_mode(setup):
     assert not (stack / "sorted/images").exists()             # nothing exported until you approve it
     scan = next(iter(FakeSS.projects.values()))["scans"][0]
     assert scan["status"] == "needs_review"
+
+
+@needs_tools
+def test_ollama_boxes_on_photo_pdf_pages(setup):
+    """#109 in Check PDFs: Ollama's boxes replace ScanSplitter's and the page waits for you, even with Approval auto."""
+    from imagepipe.tools import OllamaTool
+    from tests.test_phase3 import FakeServers
+
+    cfg, docs, stack = setup
+    fake = FakeServers()
+    try:
+        cfg.tools.ollama = OllamaTool(url=fake.url, model="fake-vl")
+        (docs / "album.pdf").write_bytes(image_pdf(1))
+        FakeSS.plan = {"album.pdf": [([(900, 900)], [])]}      # ScanSplitter: one photo, no CHECK flag
+        res = pdfcheck.run_pdf_check(cfg)
+        assert res["stats"]["pages-waiting-review"] == 1 and res["stats"]["pages-boxed-by-ollama"] == 1
+        scan = next(iter(FakeSS.projects.values()))["scans"][0]
+        assert scan["status"] == "needs_review" and len(scan["boxes"]) == 3
+    finally:
+        fake.close()
 
 
 @needs_tools

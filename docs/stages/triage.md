@@ -459,6 +459,13 @@ and their photos exported straight away to `sorted/images/` (same folders as the
 named `<PDF name>_p<page>_<n>.jpg`). With `review`, every page waits for you. With `project`, every page waits for
 you **and nothing from a project is exported until every page in it is
 approved**; the next run then exports the whole project.
+**With Ollama set up (0.9.7, #109)** (Settings > External tools > Ollama), Ollama is
+asked where each photo on every photo page is, and its boxes **replace**
+ScanSplitter's (ScanSplitter often sees prints that touch as one photo). Those pages
+are **never approved automatically**, whatever the Approval setting: each waits for
+you to check (and fix) the boxes in ScanSplitter. If Ollama finds no photos or its
+answer can't be read, ScanSplitter's own boxes stay. The run's summary counts
+`pages-boxed-by-ollama`.
 Pages with a CHECK flag always wait for you in ScanSplitter's Projects page: fix the boxes and approve them there (or delete a
 page to skip it). Every later run exports the pages you approved. When all
 pages of a PDF are done the PDF moves to `sorted/excluded/pdf-source/` - unless

@@ -13,7 +13,7 @@ reason.
 | `07-meme-graphic` | stage 5 | Meme, graphic or other non-photo image |
 | `08-size-dup` | stage 6 (phase 3) | Same photo as a better copy: smaller, cropped, rotated or re-compressed (the `similarity` column says how alike) |
 | `09-small-no-match` | stage 6 | Small image with no larger match yet; checked again on every drop |
-| `10-corrupt` | stage 2 | Unreadable or truncated |
+| `10-corrupt` | stage 2, Review tab | Unreadable or truncated; or marked **Corrupt** on the Review tab |
 | `12-blurry-accidental` | stage 9 | A-Eye reject: blurry, badly exposed or accidental |
 | `14-sidecars` | stage 9 | A sidecar whose contents were merged into its image |
 | `17-write-failed` | Conflicts tab | The ID couldn't be written and you chose **Exclude** (e.g. BMP), or the original of a photo converted to PNG. A BMP saved as PNG can be dropped back in for processing |
@@ -30,6 +30,11 @@ Not excluded (decided 27 Nov 2026):
 | `11-unsupported` | `<filestack>/sorted/quarantine/unsupported/` |
 | `13-uncertain` | `<filestack>/sorted/quarantine/uncertain/` |
 | `15-raw` | `<filestack>/sorted/raw-processed/` (a category no pipeline picks up) |
+
+File names: `<ID>_<original name>`, or just `<ID>.<ext>` when the file was already
+named by its ID (0.9.7, #110). Files excluded before 0.9.7 as `<ID>_<ID>.<ext>` can be
+renamed with Run tab → Step 4 → *Tidy excluded names* (dry run first), or
+`imagepipe phase2 tidy-excluded-names`; the manifest and excluded.csv follow.
 
 ## The CSV log
 

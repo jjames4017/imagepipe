@@ -82,6 +82,22 @@ def say(msg: str) -> None:
     log.info(msg)
 
 
+def excluded_name(pid: str, name: str) -> str:
+    """<ID>_<name> in an excluded folder; just <ID>.<ext> when the name already is the ID (#110)."""
+    rest = strip_id(name)
+    if Path(rest).stem.upper() == pid.upper():
+        return f"{pid}{Path(rest).suffix}"
+    return f"{pid}_{rest}"
+
+
+def double_id_name(pid: str, name: str) -> str | None:
+    """The tidy name for an excluded file named <ID>_<ID>.<ext> before 0.9.7 (#110), or None."""
+    stem, ext = Path(name).stem, Path(name).suffix
+    if pid and stem.upper() == f"{pid}_{pid}".upper():
+        return f"{pid}{ext}"
+    return None
+
+
 def strip_id(name: str) -> str:
     found = ids.id_from_name(name)
     if found and name.startswith(found + "_"):
@@ -374,7 +390,7 @@ class Phase2:
         pid = r["pipeline_id"] or ids.new_id()
         dest_dir = dest_dir or self.excluded / reason
         dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = free_name(dest_dir / f"{pid}_{strip_id(src.name)}")
+        dest = free_name(dest_dir / excluded_name(pid, src.name))
         transfer(str(src), dest, None, self.tc.verify)
         side = meta.sidecar_for(src)  # a RAW's .xmp sidecar goes with it
         if side.is_file():
@@ -740,6 +756,58 @@ class Phase2:
         return True, msg
 
     # -- write failures (Conflicts tab) ---------------------------------------------------------
+    def tidy_excluded_names(self, dry_run: bool = False) -> dict:
+        """Rename excluded files named <ID>_<ID>.<ext> (before 0.9.7) to <ID>.<ext> (#110): the file, its .xmp
+        sidecar, the manifest and excluded.csv. In place, in the same folder."""
+        rows = [r for r in self.m.db.execute("SELECT id, pipeline_id, current_path FROM files WHERE status='excluded' "
+                                             "AND current_path IS NOT NULL").fetchall()
+                if double_id_name(r["pipeline_id"] or "", Path(r["current_path"]).name)]
+        say(f"Excluded files with the ID twice in the name: {len(rows):,}" + (" (dry run - nothing renamed)"
+                                                                               if dry_run else ""))
+        out_dir = self.cfg.reports_dir / "phase2"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        report = out_dir / f"tidy-excluded-names{'-dry' if dry_run else ''}-{datetime.now(self.cfg.tz):%Y%m%d-%H%M%S}.csv"
+        renamed: dict[str, str] = {}
+        missing = 0
+        with open(report, "w", newline="", encoding="utf-8") as fh, \
+                Progress("Tidy excluded names", total=len(rows)) as prog:
+            w = csv.writer(fh)
+            w.writerow(["pipeline_id", "from", "to", "result"])
+            for r in rows:
+                src = Path(r["current_path"])
+                prog.update(extra=src.name)
+                if not src.is_file():
+                    w.writerow([r["pipeline_id"], src, "", "missing - left alone"])
+                    missing += 1
+                    continue
+                dest = free_name(src.with_name(double_id_name(r["pipeline_id"], src.name)))
+                if dry_run:
+                    w.writerow([r["pipeline_id"], src, dest, "would rename"])
+                    continue
+                os.rename(src, dest)
+                side = meta.sidecar_for(src)
+                if side.is_file():
+                    os.rename(side, meta.sidecar_for(dest))
+                self.update(r["id"], current_path=to_db(str(dest)))
+                self.m.event(None, r["id"], STAGE, "excluded-renamed", f"{src.name} -> {dest.name}")
+                self.m.db.commit()
+                renamed[str(src)] = str(dest)
+                w.writerow([r["pipeline_id"], src, dest, "renamed"])
+        if renamed and self.excluded_csv.is_file():
+            with open(self.excluded_csv, newline="", encoding="utf-8") as fh:
+                old = list(csv.DictReader(fh))
+            for row in old:
+                row["excluded_path"] = renamed.get(row.get("excluded_path") or "", row.get("excluded_path"))
+            tmp = self.excluded_csv.with_name(self.excluded_csv.name + ".tmp")
+            with open(tmp, "w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=EXCLUDED_COLUMNS, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(old)
+            os.replace(tmp, self.excluded_csv)
+        say(f"{'Would rename' if dry_run else 'Renamed'}: {len(rows) - missing:,}; missing on disk: {missing:,}")
+        say(f"Report: {report}")
+        return {"found": len(rows), "renamed": len(renamed), "missing": missing, "report": str(report)}
+
     def resolve_write(self, conflict_id: int, choice: str, apply_similar: bool = False) -> dict:
         """Act on a 'write' conflict: exclude, corrupt, png, sidecar or retry (and the similar ones too)."""
         first = self.m.db.execute("SELECT * FROM conflicts WHERE id=?", (conflict_id,)).fetchone()
@@ -1033,6 +1101,14 @@ def resolve_write(cfg, conflict_id: int, choice: str, apply_similar: bool = Fals
         p.close()
 
 
+def tidy_excluded_names(cfg, dry_run: bool = False) -> dict:
+    p = Phase2(cfg)
+    try:
+        return p.tidy_excluded_names(dry_run)
+    finally:
+        p.close()
+
+
 def recheck_pixel_dups(cfg, dry_run: bool = False) -> dict:
     p = Phase2(cfg)
     try:
@@ -1056,6 +1132,14 @@ def run_batches(cfg, count: int | None) -> dict:
 
     status, last = "finished", None
     n = 0
+    from imagepipe.jobeta import JobETA
+
+    em = Manifest(cfg.manifest, cfg.tz)
+    planned = em.db.execute("SELECT name, files FROM batches WHERE status IN ('planned', 'processing') ORDER BY "
+                            "status != 'processing', name NOT LIKE 'pp-%', month IS NULL, name").fetchall()
+    planned = [(r[0], r[1] or 0) for r in (planned if count is None else planned[:count])]
+    sizes = dict(planned)
+    eta = JobETA(em, "phase2", "phase 2", planned, " waiting (plus any new photos found first)")
     try:
         while count is None or n < count:
             left = waiting()
@@ -1089,9 +1173,13 @@ def run_batches(cfg, count: int | None) -> dict:
                 status = "stopped"
                 break
             done.append(last)
+            eta.batch_done(sizes.get(last) or res["stats"].get("moved", 0), last)
     except KeyboardInterrupt:
         status = "interrupted"
         say("Stopped between batches. Everything done so far is kept.")
+    finally:
+        eta.close()
+        em.close()
     say(f"Batches processed: {len(done)}" + (f" ({done[0]} to {done[-1]})" if done else ""))
     return {"status": status, "batches": done, "stats": totals}
 

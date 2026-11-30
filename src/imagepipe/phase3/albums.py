@@ -2,8 +2,10 @@
 
 Send: when a batch's review choices are processed, every album page marked "ScanSplitter" is uploaded into one
 ScanSplitter project per phase 3 batch ("ImagePipe album pages <batch>"), with the ScanSplitter settings from
-Settings > External tools. With Approval "auto", pages where ScanSplitter found photos and raised no check are
-approved straight away; the rest wait for you in ScanSplitter. The page waits too (status 'splitting').
+Settings > External tools. With Ollama set up (0.9.7, #109), Ollama is asked where each photo on the page is and
+its boxes replace ScanSplitter's (ScanSplitter often sees touching prints as one photo); those pages are never
+approved automatically - they wait for you to check in ScanSplitter. Without Ollama, Approval "auto" approves
+pages where ScanSplitter found photos and raised no check. The page waits too (status 'splitting').
 
 Fetch (Run tab button, `imagepipe phase3 fetch-albums`, and at the start of every phase 2 run): every approved page
 is exported. Its photos go to sorted/images/album-pages/<page ID>/album-<page ID>-<n>.jpg, each carrying the page's
@@ -50,6 +52,7 @@ CREATE TABLE IF NOT EXISTS album_splits (
     note        TEXT
 );
 """
+SPLIT_COLUMNS = {"ollama_photos": "INTEGER", "ss_photos": "INTEGER"}  # 0.9.7 (#109): photos found by each
 SPLIT_REASON = "album-page-split"
 COPY_TAGS = ("-XMP-dc:Subject", "-IPTC:Keywords", "-XMP-lr:HierarchicalSubject", "-XMP-digiKam:TagsList",
              "-XMP-dc:Description", "-EXIF:ImageDescription", "-IPTC:Caption-Abstract", "-XMP-dc:Title",
@@ -78,6 +81,55 @@ def say(msg: str) -> None:
 
 def ensure(db) -> None:
     db.executescript(SCHEMA)
+    have = {r[1] for r in db.execute("PRAGMA table_info(album_splits)")}
+    for col, kind in SPLIT_COLUMNS.items():
+        if col not in have:
+            db.execute(f"ALTER TABLE album_splits ADD COLUMN {col} {kind}")
+
+
+def ollama_of(cfg) -> tuple[str, str] | None:
+    t = cfg.tools
+    return (t.ollama.url, t.ollama.model) if t and t.ollama.url and t.ollama.model else None
+
+
+def ollama_boxes(ss: ScanSplitter, ollama: tuple[str, str] | None, pid: str, sid: str, scan: dict) -> dict:
+    """Ask Ollama where the photos on a scan are and put its boxes on the scan in place of ScanSplitter's (#109).
+    Returns {asked, applied, ollama, scansplitter, note}. Without Ollama set up: asked False, nothing changed."""
+    found = len(scan.get("boxes") or [])
+    if ollama is None:
+        return {"asked": False, "applied": False, "ollama": None, "scansplitter": found, "note": ""}
+    from io import BytesIO
+
+    from PIL import Image
+
+    from imagepipe.phase3 import features as ft
+
+    try:
+        with Image.open(BytesIO(ss.scan_image(pid, sid))) as im:
+            im = im.convert("RGB")
+            im.thumbnail((1280, 1280))
+            boxes = ft.ask_ollama_boxes(ollama[0], ollama[1], im)
+    except (ft.MLError, ScanSplitterError, OSError) as exc:
+        if isinstance(exc, ScanSplitterDown):
+            raise
+        return {"asked": True, "applied": False, "ollama": None, "scansplitter": found,
+                "note": f"Ollama boxes not used: {str(exc)[:120]}"}
+    if not boxes:
+        return {"asked": True, "applied": False, "ollama": 0 if boxes is not None else None, "scansplitter": found,
+                "note": "Ollama found no photos - ScanSplitter's boxes kept" if boxes is not None
+                else "Ollama's answer couldn't be read - ScanSplitter's boxes kept"}
+    from imagepipe.scansplitter import boxes_from
+
+    template = (scan.get("boxes") or [None])[0]
+    try:
+        ss.set_boxes(pid, sid, boxes_from(boxes, scan, template), scan.get("revision"))
+    except ScanSplitterDown:
+        raise
+    except ScanSplitterError as exc:
+        return {"asked": True, "applied": False, "ollama": len(boxes), "scansplitter": found,
+                "note": f"ScanSplitter didn't take Ollama's boxes ({str(exc)[:120]}) - its own boxes kept"}
+    return {"asked": True, "applied": True, "ollama": len(boxes), "scansplitter": found,
+            "note": f"boxes set by Ollama: {len(boxes)} photo(s) (ScanSplitter had found {found})"}
 
 
 def waiting(db) -> int:
@@ -95,6 +147,7 @@ class Albums:
         tools = p.cfg.tools
         self.ss_cfg = tools.scansplitter if tools else None
         self.approval = self.ss_cfg.approval if self.ss_cfg else "auto"
+        self.ollama = ollama_of(p.cfg)
         self._ss: ScanSplitter | None = None
         self._live: dict[str, dict] = {}
         self.stats: dict[str, int] = {}
@@ -130,10 +183,12 @@ class Albums:
         say(f"ScanSplitter project: '{name}' ({pid})")
         return pid
 
-    def send(self, items: list, prog=None) -> list[tuple[int, bool, str]]:
-        """items: [(review row, file row)]. Uploads each page into its batch's project.
-        Returns [(review id, ok, message)]. ScanSplitterDown is raised (nothing more is sent)."""
-        out = []
+    def send(self, items: list, prog=None, out: list | None = None) -> list[tuple[int, bool, str]]:
+        """items: [(review row, file row)]. Uploads each page into its batch's project; with Ollama set up, Ollama's
+        photo boxes replace ScanSplitter's and the page waits for you to approve it in ScanSplitter (#109).
+        Returns [(review id, ok, message)] (also appended to `out` as they come). ScanSplitterDown is raised
+        (nothing more is sent)."""
+        out = out if out is not None else []
         for rv, f in items:
             batch = rv["batch"] or f["batch"] or "unbatched"
             if prog:
@@ -148,25 +203,34 @@ class Albums:
                 sid = scans[0]["id"]
                 done = self.ss().wait_detection(pid, [sid], tick=prog.set_extra if prog else None)
                 scan = done.get(sid) or {}
-                auto = self.approval == "auto" and scan.get("boxes") and not scan.get("flags")
+                if prog:
+                    prog.set_extra(f"Ollama: {Path(f['current_path']).name}")
+                ob = ollama_boxes(self.ss(), self.ollama, pid, sid, scan)
+                auto = (not ob["asked"]) and self.approval == "auto" and scan.get("boxes") and not scan.get("flags")
                 if auto:
                     self.ss().approve(pid, sid)
+                note = "; ".join(x for x in (
+                    ob["note"] or f"{len(scan.get('boxes') or [])} photo(s) found",
+                    "approved automatically" if auto else "waiting for you in ScanSplitter") if x)
                 self.m.db.execute(
                     "INSERT OR REPLACE INTO album_splits (file_id, review_id, batch, project, scan_id, status, "
-                    "prev_status, sent_at, note) VALUES (?, ?, ?, ?, ?, 'sent', ?, ?, ?)",
-                    (f["id"], rv["id"], batch, pid, sid, f["status"], self.m.now(),
-                     f"{len(scan.get('boxes') or [])} photo(s) found" + (", approved automatically" if auto else
-                                                                         ", waiting for you in ScanSplitter")))
+                    "prev_status, sent_at, note, ollama_photos, ss_photos) VALUES (?, ?, ?, ?, ?, 'sent', ?, ?, ?, ?, ?)",
+                    (f["id"], rv["id"], batch, pid, sid, f["status"], self.m.now(), note, ob["ollama"],
+                     ob["scansplitter"]))
                 self.p.update(f["id"], status="splitting")
-                self.m.event(self.p.run_id, f["id"], "albums", "sent-to-scansplitter", f"project {pid}, scan {sid}")
+                self.m.event(self.p.run_id, f["id"], "albums", "sent-to-scansplitter",
+                             f"project {pid}, scan {sid}; {note}")
                 self.m.db.commit()
                 self.bump("pages-sent")
-                out.append((rv["id"], True, f"sent to ScanSplitter ({len(scan.get('boxes') or [])} photo(s) found"
-                                            f"{', approved automatically' if auto else ', waiting for you there'})"))
+                if ob["applied"]:
+                    self.bump("pages-boxed-by-ollama")
+                out.append((rv["id"], True, f"sent to ScanSplitter ({note})"))
             except ScanSplitterDown:
                 raise
             except (ScanSplitterError, ValueError, OSError) as exc:
                 out.append((rv["id"], False, str(exc)[:300]))
+            if prog:
+                prog.update()
         return out
 
     # -- fetch -----------------------------------------------------------------------------------

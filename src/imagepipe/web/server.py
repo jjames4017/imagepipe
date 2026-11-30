@@ -64,6 +64,8 @@ JOBS = {
     "phase2-ready-check": "Phase 2: ready check",
     "phase2-recheck-dry": "Phase 2: recheck pixel duplicates (dry run)",
     "phase2-recheck": "Phase 2: recheck pixel duplicates (moves files)",
+    "phase2-tidy-names-dry": "Tidy excluded file names (dry run)",
+    "phase2-tidy-names": "Tidy excluded file names (renames files)",
 }
 
 
@@ -144,6 +146,8 @@ def build_argv(job: str, opts: dict) -> list[str]:
         return argv
     if job == "album-fetch":
         return ["phase3", "fetch-albums"]
+    if job in ("phase2-tidy-names-dry", "phase2-tidy-names"):
+        return ["phase2", "tidy-excluded-names"] + (["--dry-run"] if job.endswith("-dry") else [])
     if job in ("phase2-recheck-dry", "phase2-recheck"):
         return ["phase2", "recheck-pixel-dups"] + (["--dry-run"] if job == "phase2-recheck-dry" else [])
     if job == "phase2-run":
