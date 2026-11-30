@@ -135,6 +135,7 @@ class PdfChecker:
         self.approval = self.ss_cfg.approval if self.ss_cfg else "auto"
         self._live: dict[str, dict] = {}
         self.stats: dict[str, int] = {}
+        self.carry: dict[int, dict] = {}   # sending a PDF again (#125): pages already fetched, by page number
 
     # helpers
     def bump(self, key: str, n: int = 1) -> None:
@@ -291,10 +292,13 @@ class PdfChecker:
         try:
             live = self.live_scans(pid)
         except ScanSplitterError as exc:
-            if "HTTP 404" in str(exc):
-                self.save(Path(row["path"]), state="error", note=f"ScanSplitter project {pid} no longer exists")
-                say(f"  {pdf}: its ScanSplitter project was deleted - left where it is")
-                self.bump("errors")
+            if "HTTP 404" in str(exc):  # deleted before it finished: back to the Review tab (#125)
+                from imagepipe.sscleanup import pdf_back_to_review
+
+                pdf_back_to_review(self.cfg, self.db, row, f"ScanSplitter project {pid} was deleted before it "
+                                                           "finished - send it again, or choose")
+                say(f"  {pdf}: its ScanSplitter project was deleted before it finished - back on the Review tab")
+                self.bump("back-to-review")
                 return
             raise
         hold = self.approval == "project" and not self.project_complete(pid)
@@ -530,6 +534,7 @@ class PdfChecker:
                 return
             raise
         sids = [s["id"] for s in uploaded]
+        self._live.pop(project, None)  # the project's pages read earlier in this run don't include these
         self.save(pdf, **base, pages=count, state="checking", ss_project=project,
                   ss_scans=[{"sid": s["id"], "page": s.get("page") or 1} for s in uploaded])
         done = ss.wait_detection(project, sids, tick=lambda t: prog.set_extra(f"{pdf.name}: {t}"))
@@ -563,6 +568,13 @@ class PdfChecker:
         ollama = ollama_of(self.cfg)  # 0.9.7 (#109): Ollama's photo boxes replace ScanSplitter's; you check them
         boxed = 0
         for page_no, scan in sorted(scans.items()):
+            if page_no in self.carry:  # fetched before the old project was deleted: its photos are kept (#125)
+                try:
+                    ss.delete_scan(project, scan["id"])
+                except ScanSplitterError:
+                    pass
+                entries.append(dict(self.carry[page_no]) | {"sid": scan["id"], "page": page_no})
+                continue
             if ollama is not None:
                 prog.set_extra(f"{pdf.name}: Ollama, page {page_no}")
                 ob = ollama_boxes(ss, ollama, project, scan["id"], scan)
@@ -572,7 +584,8 @@ class PdfChecker:
             entries.append({"sid": scan["id"], "page": page_no, "exported": False, "files": []})
         if boxed:
             self.bump("pages-boxed-by-ollama", boxed)
-        checks = sum(1 for s in scans.values() if s.get("flags") or not auto or ollama is not None)
+        checks = sum(1 for n, s in scans.items() if n not in self.carry and (s.get("flags") or not auto or
+                                                                            ollama is not None))
         self.save(pdf, **base, pages=count, verdict=verdict, state="waiting-review", page_detail=pages,
                   ss_project=project, ss_scans=entries, final_path=str(pdf),
                   note=f"{count - checks} page(s) approved automatically, {checks} waiting for review")
@@ -662,7 +675,52 @@ class PdfChecker:
             self.tidy_project()
             self.db.finish_run(self.run_id, status, self.stats)
             self.db.close()
+        if status == "finished":
+            from imagepipe.sscleanup import after_fetch
+
+            after_fetch(self.cfg)  # finished ImagePipe projects deleted from ScanSplitter (#125)
         return {"status": status, "stats": dict(self.stats)}
+
+    def resend(self, ids: list[int], prog=None, out: list | None = None) -> list[tuple[int, bool, str]]:
+        """PDFs whose ScanSplitter project was deleted before they finished, chosen for ScanSplitter again on the
+        Review tab (#125): checked and sent again into a new project. Pages already fetched keep their photos and
+        aren't sent for review again. Returns [(pdf_checks id, ok, message)] (also appended to `out` as they come)."""
+        out = out if out is not None else []
+        self.run_id = self.db.start_run("pdf-resend")
+        try:
+            for pid_ in ids:
+                row = self.db.db.execute("SELECT * FROM pdf_checks WHERE id=?", (pid_,)).fetchone()
+                if row is None:
+                    out.append((pid_, False, "no record of that PDF"))
+                    continue
+                pdf = Path(row["final_path"] or row["path"])
+                if prog:
+                    prog.set_extra(pdf.name)
+                if not pdf.is_file():
+                    out.append((pid_, False, f"the PDF isn't at {pdf} any more"))
+                    if prog:
+                        prog.update()
+                    continue
+                self.carry = {int(s["page"]): s for s in json.loads(row["ss_scans"] or "[]") if s.get("exported")}
+                try:
+                    self.check_one(pdf, prog or _NoProg())
+                    if to_db(str(pdf)) != row["path"]:
+                        self.save(Path(row["path"]), state="done", note=f"sent to ScanSplitter again as {pdf}")
+                    new = self.db.db.execute("SELECT state, note FROM pdf_checks WHERE path=?",
+                                             (to_db(str(pdf)),)).fetchone()
+                    out.append((pid_, True, f"sent to ScanSplitter again: {new['state']} - {new['note'] or ''}"[:300]))
+                except ScanSplitterDown:
+                    raise
+                except (ScanSplitterError, MoveError, OSError, subprocess.SubprocessError) as exc:
+                    out.append((pid_, False, f"{type(exc).__name__}: {exc}"[:300]))
+                finally:
+                    self.carry = {}
+                if prog:
+                    prog.update()
+        finally:
+            self.tidy_project()
+            self.db.finish_run(self.run_id, "finished", self.stats)
+        return out
 
     def tidy_project(self) -> None:
         """Delete this run's ScanSplitter projects that have nothing waiting for review."""
@@ -673,6 +731,14 @@ class PdfChecker:
                     say(f"ScanSplitter project {pid} was left empty, so it was deleted.")
             except ScanSplitterError:
                 pass
+
+
+class _NoProg:
+    def set_extra(self, *_a, **_k) -> None:
+        pass
+
+    def update(self, *_a, **_k) -> None:
+        pass
 
 
 def parse_time(value) -> datetime | None:

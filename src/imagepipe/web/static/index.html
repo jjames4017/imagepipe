@@ -53,6 +53,8 @@
   .rec { border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin-bottom:8px; }
   .rec .field { grid-template-columns: 180px 1fr; border-bottom:0; padding:4px 0; }
   .msg { padding:8px 12px; border-radius:6px; margin:8px 0; display:none; }
+  .warn-banner { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 12px; border-radius:6px; margin:8px 0; background:rgba(180,71,26,.12); }
+  .warn-banner[hidden] { display:none; }
   .msg.on { display:block; } .msg.err { background:rgba(180,71,26,.12); color:var(--warn); } .msg.good { background:rgba(34,122,75,.12); color:var(--ok); }
   .scroll { max-height:560px; overflow:auto; border:1px solid var(--line); border-radius:8px; }
   .pager { display:flex; gap:8px; align-items:center; margin-top:8px; }
@@ -209,6 +211,8 @@
         <div class="row"><button class="b" data-job="phase3-dry">Phase 3 (dry run)</button>
           <button class="b danger" data-job="phase3-run">Phase 3 - moves files</button></div>
         <div class="row"><button class="b danger" data-job="album-fetch">Fetch split photos</button><span class="hi" title="Album pages sent to ScanSplitter from the Review tab: every page approved there is exported. Its photos go to sorted/images/album-pages/ with the page's keywords, albums, caption, date, location and scanner (and named faces where it is certain which photo they are in), and the page moves to sorted/excluded/album-page-split. A page approved with no photos stays a photo. Phase 2 also does this at the start of every run.">?</span></div>
+        <div class="row"><button class="b" data-job="ss-cleanup-dry">ScanSplitter clean-up (dry run)</button>
+          <button class="b danger" data-job="ss-cleanup">ScanSplitter clean-up</button><span class="hi" title="Deletes ImagePipe's own ScanSplitter projects (album pages, Check PDFs) once finished: every page approved, every page fetched back into ImagePipe, none in error, and the wait in Settings > External tools > ScanSplitter passed since the last fetch. Only the ScanSplitter project goes - photos and records stay. Projects deleted in ScanSplitter before they finished: their pages not fetched yet go back to the Review tab. Runs by itself after Fetch split photos and Check PDFs when Delete finished ImagePipe projects is ticked. The dry run changes nothing and writes a report (Reports tab).">?</span></div>
       </div>
       <div class="card">
         <h2>Notifications</h2>
@@ -320,6 +324,9 @@
         <select id="cf-bulk"><option value="recommended">recommended value</option></select>
         <button class="b" id="cf-bulk-go">Apply</button><span class="hi" title="Gives every conflict on this page that has no choice yet the option picked here, where that conflict has it: the recommended value, or a source / write-failed option. Conflicts you have already chosen for are left alone. You can still change any of them afterwards. Nothing is written until Process batch.">?</span>
         <button class="b danger" id="cf-process">Process batch</button><span class="hi" title="Saves this page, then checks every conflict in the chosen batch (or every batch) has a choice. If any hasn't, it lists the pages to look at and does nothing. Otherwise it runs as a job: the chosen dates and locations are written into the photos, and write failures are acted on. One that can't be done keeps its choice and stays waiting.">?</span></div>
+      <div class="warn-banner" id="cf-outdated" hidden><span id="cf-outdated-text"></span>
+        <button class="b" data-recheck="cf" data-dry="1">Re-check (dry run)</button>
+        <button class="b" data-recheck="cf">Re-check</button><span class="hi" title="Looks again, with today's rules, at each waiting card that has no choice yet and was made under older rules. A card today's rules wouldn't make is closed (with a note why); a card whose proposal changed gets the new one; the rest stay. Cards you have already chosen for are never touched. Some re-checks ask Ollama, so it can take a while - follow it on the Run tab. The dry run changes nothing and lists what would happen (Reports tab).">?</span></div>
       <div class="msg" id="cf-msg"></div>
       <div id="cf-list"></div>
       <div class="pager"><button class="b" id="cf-prev">Previous</button>
@@ -355,6 +362,9 @@
           <option value="document">Document (album pages)</option><option value="corrupt">Corrupt</option></select>
         <button class="b" id="rv-bulk-go">Apply</button><span class="hi" title="Gives every card on this page that has no choice yet the choice picked here, where that card has it (for example ScanSplitter only for album pages). Cards you have already chosen for are left alone. Recommended: what ImagePipe proposes - Accept for screenshots, documents, small photos, duplicates and crops (keep the copy marked recommended), ScanSplitter for album pages, and for a group the recommended photo only. You can still change any card afterwards. Nothing moves until Process batch.">?</span>
         <button class="b danger" id="rv-process">Process batch</button><span class="hi" title="Saves this page, then checks every card in the chosen batch (or every batch) has a choice and that no two choices clash (one photo moved by two cards, or moved by one and kept by another). If anything is missing it lists the pages to look at and does nothing. Otherwise it runs as a job: photos are moved as chosen, duplicates merged into the kept copy, and album pages for ScanSplitter are sent last, one ScanSplitter project per batch. A card that can't be done keeps its choice and stays waiting.">?</span></div>
+      <div class="warn-banner" id="rv-outdated" hidden><span id="rv-outdated-text"></span>
+        <button class="b" data-recheck="rv" data-dry="1">Re-check (dry run)</button>
+        <button class="b" data-recheck="rv">Re-check</button><span class="hi" title="Looks again, with today's rules, at each waiting card that has no choice yet and was made under older rules. A card today's rules wouldn't make is closed (with a note why); a card whose proposal changed gets the new one; the rest stay. Cards you have already chosen for are never touched. Some re-checks ask Ollama, so it can take a while - follow it on the Run tab. The dry run changes nothing and lists what would happen (Reports tab).">?</span></div>
       <div class="msg" id="rv-msg"></div>
       <div id="rv-list"></div>
       <div class="pager"><button class="b" id="rv-prev">Previous</button>
@@ -638,8 +648,8 @@ $("#pdf-projects-load").onclick = async () => {
 const DIRTY = {reviews: {}, conflicts: {}};   // card id -> {choice, similar}; saved on Previous/Next/page/Process
 const dirtyCount = scope => Object.keys(DIRTY[scope]).length;
 async function saveChoices(scope) {
-  const items = Object.entries(DIRTY[scope]).map(([id, v]) => v.group ? {group: v.group, keep: v.keep, date_from: v.date_from, gps_from: v.gps_from} :
-    ({id: Number(id), choice: v.choice, similar: !!v.similar, date_from: v.date_from, gps_from: v.gps_from}));
+  const items = Object.entries(DIRTY[scope]).map(([id, v]) => v.group ? {group: v.group, keep: v.keep, date_from: v.date_from, gps_from: v.gps_from, move_to: v.move_to} :
+    ({id: Number(id), choice: v.choice, similar: !!v.similar, date_from: v.date_from, gps_from: v.gps_from, move_to: v.move_to}));
   if (!items.length) return true;
   try { await api("/api/decisions/save", {scope, items}); DIRTY[scope] = {}; return true; }
   catch (e) { showMsg($(scope === "reviews" ? "#rv-msg" : "#cf-msg"), "Choices not saved: " + e.message, false); return false; }
@@ -702,6 +712,18 @@ async function processBatch(scope, prefix, kind, field) {
     showMsg($(`#${prefix}-msg`), "Started - follow it on the Run tab. Come back here when it has finished.", true); poll(); }
   catch (e) { showMsg($(`#${prefix}-msg`), e.message, false); }
 }
+// cards made under older rules (#124): a banner with Re-check
+function showOutdated(prefix, n) {
+  $(`#${prefix}-outdated`).hidden = !n;
+  if (n) $(`#${prefix}-outdated-text`).textContent = `${n.toLocaleString()} waiting card(s) without a choice were made under older rules.`;
+}
+$$("[data-recheck]").forEach(b => b.onclick = async () => {
+  const prefix = b.dataset.recheck, dry = !!b.dataset.dry, scope = prefix === "rv" ? "reviews" : "conflicts";
+  if (!dry && !confirm("Re-check the waiting cards made under older rules?\n\nCards today's rules wouldn't make are CLOSED (the photo stays where it is); changed proposals are updated. Cards you have chosen for are left alone.")) return;
+  try { await api("/api/job/start", {kind: `recheck-${scope}${dry ? "-dry" : ""}`, options: {}}); lineCount = 0; $("#log").textContent = "";
+    showMsg($(`#${prefix}-msg`), "Started - follow it on the Run tab. Come back here when it has finished.", true); poll(); }
+  catch (e) { showMsg($(`#${prefix}-msg`), e.message, false); }
+});
 function chooseButtons(scope, id, current) {
   $$(`[data-${scope === "reviews" ? "rv" : "pick"}="${id}"]`).forEach(b => b.classList.toggle("chosen", b.dataset.act === current || b.dataset.key === current));
 }
@@ -717,7 +739,7 @@ document.addEventListener("click", e => {
   // 1-2 pictures as big as the window allows; 3 or more at 3x the card size in a row that scrolls (#121)
   z.classList.toggle("pair", imgs.length === 2); z.classList.toggle("many", imgs.length > 2);
   const size = imgs.length > 2 ? 1080 : 2048;
-  z.innerHTML = imgs.map(i => `<figure><img src="/api/thumb?file_id=${i.dataset.file}&size=${size}" alt="">${esc(i.dataset.label || "")}</figure>`).join("");
+  z.innerHTML = imgs.map(i => `<figure><img src="/api/thumb?${i.dataset.pdfcard ? "card=" + i.dataset.pdfcard : "file_id=" + i.dataset.file}&size=${size}" alt="">${esc(i.dataset.label || "")}</figure>`).join("");
   z.classList.add("on");
 });
 $("#zoom").onclick = e => { if (e.target.tagName !== "IMG") $("#zoom").classList.remove("on"); };  // scrolling doesn't close it
@@ -744,7 +766,7 @@ async function loadConflicts(off) {
   if (cfOff && cfOff >= r.total) return loadConflicts(Math.max(0, Math.floor((r.total - 1) / CF_PAGE) * CF_PAGE));
   const p = r.pending || {};
   $("#cf-count").textContent = `${r.total.toLocaleString()} shown - waiting: ${(p.date || 0).toLocaleString()} dates, ${(p.gps || 0).toLocaleString()} locations, ${(p.write || 0).toLocaleString()} write failed`;
-  $("#cf-bar").hidden = !pendingView;
+  $("#cf-bar").hidden = !pendingView; showOutdated("cf", pendingView ? r.outdated : 0);
   Object.keys(CF_ROWS).forEach(k => delete CF_ROWS[k]);
   $("#cf-list").innerHTML = r.rows.map(c => {
     CF_SAVED[c.id] = c.choice;
@@ -828,7 +850,7 @@ $("#cf-process").onclick = () => processBatch("conflicts", "cf", "process-confli
 // ---------- review (phase 3)
 let rvOff = 0; const RV_PAGE = 25;
 const KIND = {classify: "Not a photo?", duplicate: "Possible duplicate", crop: "Possible crop", small: "Small, no bigger copy",
-  album: "Album page?"};
+  album: "Album page?", pdf: "PDF - send to ScanSplitter again?"};
 const RV_SAVED = {}, RV_ITEMS = {};
 const CORRUPT_HELP = "The whole file is corrupt: when the batch is processed it moves to sorted/excluded/10-corrupt. (For an album page where only one photo is damaged, use ScanSplitter and leave that photo out there.)";
 function rvButtons(it, chosen) {
@@ -839,9 +861,13 @@ function rvButtons(it, chosen) {
   if (it.kind === "album") return b("scansplitter", "ScanSplitter", "Sends the page to ScanSplitter when the batch is processed (one project per batch, with your ScanSplitter settings). With Ollama set up, Ollama marks where each photo is (ScanSplitter often sees touching prints as one) and the page waits for you to check it in ScanSplitter. Once approved, Fetch split photos (Run tab, and the start of every phase 2 run) puts each photo into sorted/images/album-pages/ with the page's keywords, albums, caption, date, location and scanner, and moves the page to sorted/excluded/album-page-split.") +
     b("document", "Document", "Moves the page to sorted/documents (for Paperless) when the batch is processed.") +
     b("ignore", "Ignore", "Keeps it as one photo: it carries on to the library and is never asked about as an album page again.") + corrupt;
-  if (it.kind === "duplicate" || it.kind === "crop") return b("swap", "Keep image 1", `Image 1 stays: image 2's metadata (dates, places, keywords, faces) is merged into it and image 2 moves to ${where}.`) +
+  if (it.kind === "pdf") return b("scansplitter", "ScanSplitter", "Checks the PDF again and sends it into a new ScanSplitter project when the batch is processed, with your ScanSplitter settings. Pages fetched before the old project was deleted keep their photos and aren't sent for review again.") +
+    b("document", "Document", "It stays in sorted/documents (for Paperless) as a document and is never checked for photos again.") +
+    b("ignore", "Ignore", "Leaves the PDF where it is (sorted/documents); it isn't sent to ScanSplitter again.") +
+    b("corrupt", "Corrupt", "The PDF moves to sorted/quarantine/corrupt.");
+  if (it.kind === "duplicate" || it.kind === "crop") return dupToSel(it, [it.file, it.other]) + b("swap", "Keep image 1", `Image 1 stays: image 2's metadata (dates, places, keywords, faces) is merged into it and image 2 moves to ${where}.`) +
     b("accept", "Keep image 2", `Image 2 stays: image 1's metadata (dates, places, keywords, faces) is merged into it and image 1 moves to ${where}.`) +
-    b("reject", "Keep both", "Not a duplicate: both pictures stay and carry on to the library.") +
+    b("reject", "Keep both", "Not a duplicate: both pictures stay and carry on to the library, and they are recorded as different photos - never matched as duplicates again.") +
     b("corrupt", "Corrupt", "Image 1's whole file is corrupt: it moves to sorted/excluded/10-corrupt; image 2 stays.");
   if (it.kind === "small") return b("accept", `Accept: move to ${esc(it.proposal)}`, `Moves it to ${where}. It is checked again against later batches; a bigger copy found later moves it to 08-size-dup.`) +
     b("reject", "Reject - keep it", "Keeps the small photo; it carries on to the library.") + corrupt;
@@ -854,17 +880,37 @@ function rvButtons(it, chosen) {
     HELP("Moves this file to the place picked in the list when the batch is processed: a sorted category (its pipeline takes it from there - documents go on to Paperless), an excluded folder (06-screenshot, 07-meme-graphic, 10-corrupt, 18-junk for files you just want gone - never deleted) or a quarantine folder. The list starts on what ImagePipe proposes. Which places are offered: Settings > Endpoints.") +
     b("reject", "Ignore", "Leaves it where it is, in the pipeline it is in now (images today), and it carries on there.") + corrupt;
 }
+// where the photos a duplicate/crop/group card moves go (#123): 08-size-dup, or any place in Settings > Endpoints
+const DUP_DEFAULT = "excluded/08-size-dup";
+const dupTo = it => { const d = DIRTY.reviews[rvKey(it)]; return (d && d.move_to !== undefined ? d.move_to : it.move_to) || DUP_DEFAULT; };
+const dupShort = k => k.replace(/^excluded\//, "");
+function dupToSel(it, files) {
+  const own = new Set(files.filter(Boolean).map(f => "sorted/" + (f.category || "images"))), cur = dupTo(it);
+  const keys = [{key: DUP_DEFAULT, label: "excluded: 08-size-dup - merged copies (default)"}, ...MOVE_LIST.filter(e => e.key !== DUP_DEFAULT && !own.has(e.key))];
+  return `<span class="muted">Moves to</span> <select data-dupto="${it.id}">${keys.map(e => `<option value="${esc(e.key)}"${e.key === cur ? " selected" : ""}>${esc(e.label)}</option>`).join("")}</select>` +
+    HELP("Where the picture(s) this card moves go when the batch is processed. Their metadata (dates, places, keywords, faces) is still merged into the kept picture first. 08-size-dup is the usual place for merged copies; pick another (for example 18-junk or documents) when they aren't just copies. Which places are offered: Settings > Endpoints.");
+}
+function setDupTo(it, key) {
+  const k = rvKey(it), prev = DIRTY.reviews[k] || (it.type === "group" ? {group: it.cards, keep: rvChoice(it) || []} : {choice: rvChoice(it) || ""});
+  DIRTY.reviews[k] = {...prev, move_to: key === DUP_DEFAULT ? "" : key};
+  $(`[data-card="${it.id}"]`).classList.add("unsaved");
+  if (it.type === "group") markGroup(it.id, rvChoice(it), it); else markPair(it.id, rvChoice(it), it);
+  loadBar("reviews", "rv");
+}
 // KEEP / MOVES marks on the pictures of a duplicate or crop card (#107)
-function markPair(id, choice) {
+function markPair(id, choice, it) {
+  const to = dupShort(it ? dupTo(it) : DUP_DEFAULT);
   const figs = $$(`[data-card="${id}"] figure[data-img]`); if (figs.length < 2) return;
   const st = {swap: ["keep", "moves"], accept: ["moves", "keep"], reject: ["keep", "keep"], corrupt: ["moves", "keep"]}[choice] || ["", ""];
   figs.forEach((f, i) => { f.classList.remove("keep", "moves"); if (st[i]) f.classList.add(st[i]);
-    const t = $(".tag", f); t.textContent = st[i] === "keep" ? "KEEP" : st[i] === "moves" ? (choice === "corrupt" ? "MOVES to 10-corrupt" : "MOVES to 08-size-dup") : ""; });
+    const t = $(".tag", f); t.textContent = st[i] === "keep" ? "KEEP" : st[i] === "moves" ? (choice === "corrupt" ? "MOVES to 10-corrupt" : "MOVES to " + to) : ""; });
 }
-function markGroup(id, keep) {
-  $$(`[data-card="${id}"] figure[data-img]`).forEach(f => { const k = keep ? keep.includes(Number(f.dataset.img)) : null;
+function markGroup(id, keep, it) {
+  const to = dupShort(it ? dupTo(it) : DUP_DEFAULT), figs = $$(`[data-card="${id}"] figure[data-img]`);
+  const ka = $(`[data-keepall="${id}"]`); if (ka) ka.classList.toggle("chosen", !!keep && figs.every(f => keep.includes(Number(f.dataset.img))));
+  figs.forEach(f => { const k = keep ? keep.includes(Number(f.dataset.img)) : null;
     f.classList.toggle("keep", k === true); f.classList.toggle("moves", k === false);
-    $(".tag", f).textContent = k === true ? "KEEP" : k === false ? "MOVES to 08-size-dup" : "";
+    $(".tag", f).textContent = k === true ? "KEEP" : k === false ? "MOVES to " + to : "";
     const t = $("[data-toggle]", f); if (t) t.textContent = k === true ? "Move this one" : "Keep this one"; });
 }
 const rvChoice = it => it.type === "group" ? (DIRTY.reviews["g" + it.id] ? DIRTY.reviews["g" + it.id].keep : it.keep) :
@@ -904,25 +950,25 @@ function setPick(it, field, fid) {
 function setGroup(it, keep) {
   const saved = JSON.stringify(it.keep || null), now = JSON.stringify(keep && keep.length ? keep : null);
   const prev = DIRTY.reviews["g" + it.id] || {};
-  if (saved === now && !prev.date_from && !prev.gps_from) delete DIRTY.reviews["g" + it.id];
-  else DIRTY.reviews["g" + it.id] = {group: it.cards, keep: keep || [], date_from: prev.date_from, gps_from: prev.gps_from};
-  markGroup(it.id, keep && keep.length ? keep : null);
+  if (saved === now && !prev.date_from && !prev.gps_from && prev.move_to === undefined) delete DIRTY.reviews["g" + it.id];
+  else DIRTY.reviews["g" + it.id] = {group: it.cards, keep: keep || [], date_from: prev.date_from, gps_from: prev.gps_from, move_to: prev.move_to};
+  markGroup(it.id, keep && keep.length ? keep : null, it);
   const card = $(`[data-card="${it.id}"]`); card.classList.toggle("unsaved", saved !== now); card.classList.toggle("decided", saved === now && !!it.keep);
   loadBar("reviews", "rv");
 }
 function setCard(it, choice) {
   const prev = DIRTY.reviews[it.id] || {};
-  if (choice === (RV_SAVED[it.id] || "") && !prev.date_from && !prev.gps_from) delete DIRTY.reviews[it.id];
-  else DIRTY.reviews[it.id] = {choice, date_from: prev.date_from, gps_from: prev.gps_from};
+  if (choice === (RV_SAVED[it.id] || "") && !prev.date_from && !prev.gps_from && prev.move_to === undefined) delete DIRTY.reviews[it.id];
+  else DIRTY.reviews[it.id] = {choice, date_from: prev.date_from, gps_from: prev.gps_from, move_to: prev.move_to};
   chooseButtons("reviews", it.id, choice); markCard($(`[data-card="${it.id}"] .row`), RV_SAVED[it.id] || "", choice);
   const mv = $(`[data-rv="${it.id}"][data-act="move"]`); if (mv) mv.classList.toggle("chosen", (choice || "").startsWith("move:"));
-  if (it.kind === "duplicate" || it.kind === "crop") markPair(it.id, choice);
+  if (it.kind === "duplicate" || it.kind === "crop") markPair(it.id, choice, it);
 }
-const RECOMMENDED = {small: "accept", duplicate: "accept", crop: "accept", album: "scansplitter"};
+const RECOMMENDED = {small: "accept", duplicate: "accept", crop: "accept", album: "scansplitter", pdf: "scansplitter"};
 let MOVE_LIST = [];
-const BULK = {keep: {classify: "reject", small: "reject", duplicate: "reject", crop: "reject", album: "ignore"},
-  scansplitter: {album: "scansplitter"}, document: {album: "document"},
-  corrupt: {classify: "corrupt", small: "corrupt", duplicate: "corrupt", crop: "corrupt", album: "corrupt"}};
+const BULK = {keep: {classify: "reject", small: "reject", duplicate: "reject", crop: "reject", album: "ignore", pdf: "ignore"},
+  scansplitter: {album: "scansplitter", pdf: "scansplitter"}, document: {album: "document", pdf: "document"},
+  corrupt: {classify: "corrupt", small: "corrupt", duplicate: "corrupt", crop: "corrupt", album: "corrupt", pdf: "corrupt"}};
 function renderGroup(it) {
   const chosen = rvChoice(it);
   const figs = it.photos.map((f, i) => f ? `<figure data-img="${f.id}">${thumbImg(f.id, "Image " + (i + 1))}
@@ -932,10 +978,13 @@ function renderGroup(it) {
       <button class="b" data-only="${f.id}" data-g="${it.id}">Keep only this one</button></div></figure>` : "").join("");
   const pairs = it.details.map(d => `card ${d.card}: ${esc(d.kind)} ${d.emb ?? "?"}% / hash ${d.hash ?? "?"}%`).join(" · ");
   const cls = chosen ? (DIRTY.reviews["g" + it.id] ? " unsaved" : " decided") : "";
-  return `<div class="conf${cls}" data-card="${it.id}"><div class="row" style="justify-content:space-between"><b>Group of ${it.photos.length} similar photos - 08-size-dup</b>
+  const all = JSON.stringify([...(chosen || [])].sort()) === JSON.stringify(it.photos.filter(Boolean).map(f => f.id).sort());
+  return `<div class="conf${cls}" data-card="${it.id}"><div class="row" style="justify-content:space-between"><b>Group of ${it.photos.length} similar photos - ${esc(dupShort(dupTo(it)))}</b>
     <span class="muted">cards ${it.cards.join(", ")} - batch ${esc(it.batch || "")}</span></div>
     <div class="thumbs">${figs}</div>
-    <div>Pick the photo(s) to keep: every other one is merged into the recommended kept photo (or the first kept one) and moves to 08-size-dup.
+    <div class="row" style="margin:6px 0"><button class="b${all ? " chosen" : ""}" data-keepall="${it.id}">Keep all</button>${HELP("They are all different photos (for example a burst): every picture stays and carries on to the library, nothing is merged, and they are recorded as different photos - never matched as duplicates again. Click again to clear.")}
+      ${dupToSel(it, it.photos)}</div>
+    <div>Pick the photo(s) to keep: every other one is merged into the recommended kept photo (or the first kept one) and moves to the place picked above (08-size-dup unless you change it).
       ${HELP("These cards all share photos, so they are decided together: one choice for the whole group, no clashes. Keep this one / Move this one switches one picture; Keep only this one keeps it and moves all the others. At least one picture is always kept. Nothing moves until Process batch.")}</div>
     <div class="muted">${pairs}</div></div>`;
 }
@@ -948,7 +997,7 @@ async function loadReviews(off) {
     undecided: pendingView && $("#rv-undecided").checked ? 1 : ""}));
   if (rvOff && rvOff >= r.total) return loadReviews(Math.max(0, Math.floor((r.total - 1) / RV_PAGE) * RV_PAGE));
   $("#rv-count").textContent = `${r.total.toLocaleString()} item(s)`;
-  $("#rv-bar").hidden = !pendingView;
+  $("#rv-bar").hidden = !pendingView; showOutdated("rv", pendingView ? r.outdated : 0);
   const fig = (f, label, n, rec, it) => f ? `<figure data-img="${f.id}">${thumbImg(f.id, label)}
       ${n ? `<b>Image ${n}</b>${rec ? ` <span class="rec">recommended</span>` : ""}` : esc(label)}
       <div class="muted">${esc(f.pipeline_id || "")} ${f.width || "?"}x${f.height || "?"}</div>${it ? whenHtml(it, f.id) : ""}<span class="tag"></span></figure>` : "";
@@ -962,6 +1011,7 @@ async function loadReviews(off) {
     const pair = it.kind === "duplicate" || it.kind === "crop";
     const facts = it.kind === "classify" ? `${esc(d.class)} - ${d.confidence}% sure<div class="muted">${esc(d.how || "")}</div>`
       : it.kind === "small" ? `long edge ${d.long_edge}px${d.human_work ? " - has your work" : ""}`
+      : it.kind === "pdf" ? `${esc(d.path || "")}<div class="muted">${d.pages ?? "?"} page(s); ${d.fetched ?? 0} of ${d.sent ?? "?"} page(s) were fetched before the project was deleted (their photos are kept)</div>`
       : it.kind === "album" ? `${d.regions} photos on one ${esc(d.size || "")} scan - it isn't compared with other photos as a duplicate` +
         `<div class="muted">${d.ollama !== undefined ? `Ollama: ${d.ollama}${d.ollama_why ? " (" + esc(d.ollama_why) + ")" : ""} - ` : d.ollama_error ? "Ollama not reachable - " : ""}` +
         `shape check: ${d.shape ?? "?"}${d.decided_by ? ` - decided by ${esc(d.decided_by)}` : ""}` +
@@ -974,15 +1024,23 @@ async function loadReviews(off) {
       it.status !== "pending" ? `<span class="pill">${esc(it.status)}${it.decided_at ? " " + esc(it.decided_at) : ""}</span>` : "";
     const pending = it.status === "pending";
     const cls = !pending ? "" : chosen !== it.choice ? " unsaved" : chosen ? " decided" : "";
-    const pics = pair ? fig(it.file, "Image 1", 1, false, it) + fig(it.other, "Image 2", 2, true, it) : fig(it.file, "this photo", 0, false);
+    const pics = it.kind === "pdf" ? `<figure><img class="zoomable" loading="lazy" src="/api/thumb?card=${it.id}" data-pdfcard="${it.id}" data-label="page 1" alt=""
+        onerror="this.replaceWith(Object.assign(document.createElement('div'),{textContent:'(no preview)'}))">page 1</figure>`
+      : pair ? fig(it.file, "Image 1", 1, false, it) + fig(it.other, "Image 2", 2, true, it) : fig(it.file, "this photo", 0, false);
     return `<div class="conf${cls}" data-card="${it.id}"><div class="row" style="justify-content:space-between"><b>${esc(KIND[it.kind] || it.kind)} - ${esc(it.proposal)}</b>
       ${tag} <span class="muted">card ${it.id} - batch ${esc(it.batch || "")}</span></div>
       <div class="thumbs">${pics}</div>
       <div>${facts}</div>${it.note ? `<div class="muted">${esc(it.note)}</div>` : ""}
       <div class="row" style="margin-top:6px">${pending ? rvButtons(it, chosen) : ""}</div></div>`;
   }).join("") || `<p class="muted">Nothing here${pendingView && $("#rv-undecided").checked ? " without a choice" : ""}.</p>`;
-  r.items.forEach(it => { if (it.type === "group") markGroup(it.id, rvChoice(it));
-    else if ((it.kind === "duplicate" || it.kind === "crop") && it.status === "pending") markPair(it.id, rvChoice(it)); });
+  r.items.forEach(it => { if (it.type === "group") markGroup(it.id, rvChoice(it), it);
+    else if ((it.kind === "duplicate" || it.kind === "crop") && it.status === "pending") markPair(it.id, rvChoice(it), it); });
+  $$("[data-dupto]").forEach(sel => sel.onchange = () => setDupTo(RV_ITEMS[sel.dataset.dupto], sel.value));
+  $$("[data-keepall]").forEach(b => b.onclick = () => {
+    const it = RV_ITEMS[b.dataset.keepall], ids = it.photos.filter(Boolean).map(f => f.id), cur = rvChoice(it) || [];
+    const all = cur.length === ids.length && ids.every(x => cur.includes(x));
+    setGroup(it, all ? null : ids);
+  });
   $$("[data-rv]").forEach(b => b.onclick = () => {
     const it = RV_ITEMS[b.dataset.rv], cur = rvChoice(it);
     let act = b.dataset.act;

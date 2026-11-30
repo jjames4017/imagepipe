@@ -48,6 +48,8 @@ class ScanSplitterTool:
     approval: str = "auto"                   # auto: no-CHECK pages approved by ImagePipe; review: you approve
                                              # every page; project: you approve every page, and nothing from a
                                              # project is exported until all its pages are approved
+    delete_finished: bool = True             # delete ImagePipe's projects once every page is approved and fetched,
+    delete_after_days: int = 30              # ... and this many days have passed since the last fetch (#125)
 
     def project_settings(self) -> dict:
         """The settings dict for ScanSplitter's PATCH /api/projects/{pid}."""
@@ -106,6 +108,8 @@ def _parse_scansplitter(raw: dict) -> ScanSplitterTool:
         raise ConfigError("tools.scansplitter.quality must be from 1 to 100")
     if t.max_pdfs_per_project < 1:
         raise ConfigError("tools.scansplitter.max_pdfs_per_project must be at least 1")
+    if t.delete_after_days < 0:
+        raise ConfigError("tools.scansplitter.delete_after_days must be 0 or more")
     return t
 
 

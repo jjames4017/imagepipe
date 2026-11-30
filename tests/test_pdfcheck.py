@@ -140,6 +140,8 @@ class FakeSS(BaseHTTPRequestHandler):
     def do_PATCH(self):
         body = json.loads(self._body())
         m = re.match(r"^/api/projects/([^/]+)$", self.path)
+        if m and m.group(1) not in self.projects:
+            return self._send(404, {"detail": "Project not found"})
         if m:
             self.projects[m.group(1)]["settings"] = body["settings"]
             return self._send(200, self.projects[m.group(1)])
@@ -486,3 +488,45 @@ def test_pdf_without_photos_goes_to_uncertain(setup):
     assert res["stats"]["pages-now-without-photos"] == 1 and res["stats"]["pdfs-without-photos"] == 1
     assert (stack / "sorted/quarantine/pdf-uncertain/box1/split.pdf").exists()
     assert (stack / "sorted/excluded/pdf-reprocessed/split_p001_1.jpg").exists()
+
+
+@needs_tools
+def test_pdf_project_deleted_early_goes_to_review_and_is_sent_again(setup):
+    """#125: a photo PDF whose project was deleted before every page was fetched becomes a PDF card on the Review
+    tab; ScanSplitter sends it again into a new project, keeping the page already fetched."""
+    from imagepipe.manifest import Manifest
+    from imagepipe.phase3 import decisions
+    from imagepipe.phase3.run import list_reviews
+
+    cfg, docs, stack = setup
+    (docs / "album.pdf").write_bytes(image_pdf(2))
+    (docs / "other.pdf").write_bytes(image_pdf(1))
+    FakeSS.plan = {"album.pdf": [([(900, 900)], []), ([(800, 900)], ["edge"])],   # page 2 waits for you
+                   "other.pdf": [([(900, 900)], ["edge"])]}
+    pdfcheck.run_pdf_check(cfg)
+    images = stack / "sorted/images/box1"
+    assert [p.name for p in images.iterdir()] == ["album_p001_1.jpg"]
+    FakeSS.projects.clear()                                                   # deleted in ScanSplitter
+    res = pdfcheck.run_pdf_check(cfg)
+    assert res["stats"].get("back-to-review") == 2
+    cards = {Path(i["detail"]["path"]).name: i for i in list_reviews(cfg, "pending")["items"]}
+    assert set(cards) == {"album.pdf", "other.pdf"} and cards["album.pdf"]["kind"] == "pdf"
+    assert cards["album.pdf"]["detail"]["fetched"] == 1
+    assert pdfcheck.run_pdf_check(cfg)["stats"].get("back-to-review") is None   # not asked twice
+    decisions.save(cfg, "reviews", [{"id": cards["album.pdf"]["id"], "choice": "scansplitter"},
+                                    {"id": cards["other.pdf"]["id"], "choice": "document"}])
+    out = decisions.process(cfg, "reviews")
+    assert (out["done"], out["failed"]) == (2, 0)
+    proj = next(iter(FakeSS.projects.values()))
+    assert len(proj["scans"]) == 1                                            # page 1 already fetched: not sent again
+    proj["scans"][0]["status"] = "approved"
+    pdfcheck.run_pdf_check(cfg)
+    assert sorted(p.name for p in images.iterdir()) == ["album_p001_1.jpg", "album_p002_1.jpg"]
+    assert (stack / "sorted/excluded/pdf-source/album.pdf").exists() and (docs / "other.pdf").exists()
+    c = pdfcheck.PdfChecker(cfg)
+    st = {Path(r["path"]).name: (r["state"], r["verdict"]) for r in c.db.db.execute("SELECT * FROM pdf_checks")}
+    c.db.close()
+    assert st["other.pdf"] == ("done", "document") and st["album.pdf"][0] == "done"
+    m = Manifest(cfg.manifest, cfg.tz)
+    assert m.db.execute("SELECT COUNT(*) FROM reviews WHERE status='pending'").fetchone()[0] == 0
+    m.close()

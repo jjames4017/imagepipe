@@ -475,6 +475,21 @@ so removing all its boxes and approving it is how you say "no photos here".
 ScanSplitter's own Deliver is never used. A run's project is deleted again at
 the end if nothing in it is waiting for review.
 
+**Finished projects (0.9.10, #125).** With **Delete finished ImagePipe projects**
+ticked (Settings → External tools → ScanSplitter, on by default), a project
+ImagePipe made is deleted from ScanSplitter after Check PDFs or Fetch split photos
+once every page is approved, every page has been fetched back, no page is in error,
+and **Wait after the last fetch** (30 days) has passed - so Reprocess still works
+until then. Only the ScanSplitter project goes; photos and records stay. Run tab →
+**ScanSplitter clean-up (dry run)** / **ScanSplitter clean-up**, or `imagepipe
+scansplitter-cleanup [--dry-run]`; report in `reports/scansplitter/`. A project
+deleted in ScanSplitter after everything was fetched is fine. One deleted *before*
+it finished: its PDFs not fully fetched become **PDF cards on the Review tab** (send
+again, document, ignore, corrupt) - see [Phase 3](phase3.md#dry-run-and-review).
+Also fixed in 0.9.10: in one Check PDFs run, a second photo PDF going into the same
+project had its pages taken for deleted (since 0.6.2) and was set aside as having
+no photos.
+
 Pages of PDFs that turn out not to be photo PDFs are taken out of the project
 again, so the review list only holds real photo pages. Every move and every
 exported photo is in `actions.csv` and the Actions tab. `imagepipe triage

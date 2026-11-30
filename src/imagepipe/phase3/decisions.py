@@ -29,7 +29,9 @@ from imagepipe.phase3.run import (
     group_photos,
     group_recommended,
     link_groups,
+    move_to_valid,
     p3_schema,
+    record_not_same,
     review_actor,
     review_items,
 )
@@ -59,7 +61,8 @@ def _check_scope(scope: str) -> None:
 # -- saving -----------------------------------------------------------------------------------------
 def save(cfg, scope: str, items: list[dict]) -> dict:
     """items: [{id, choice ('' clears it), similar (conflicts: the same choice on every similar one)}], or for a
-    review group card (#108): {group: [card ids], keep: [photo file ids] (empty clears it)}."""
+    review group card (#108): {group: [card ids], keep: [photo file ids] (empty clears it)}. Duplicate/crop and
+    group cards also take move_to: where the photos they move go (#123; empty = 08-size-dup)."""
     _check_scope(scope)
     m = _open(cfg)
     saved = similar = 0
@@ -68,8 +71,8 @@ def save(cfg, scope: str, items: list[dict]) -> dict:
         for it in items:
             pick = {k: int(it[f"{k}_from"]) for k in ("date", "gps") if it.get(f"{k}_from")} or None
             if scope == "reviews" and it.get("group"):
-                saved += _save_group(m, [int(x) for x in it["group"]], [int(x) for x in it.get("keep") or []], now,
-                                     pick)
+                saved += _save_group(cfg, m, [int(x) for x in it["group"]], [int(x) for x in it.get("keep") or []],
+                                     now, pick, str(it.get("move_to") or "") or None)
                 continue
             rid, choice = int(it.get("id") or 0), str(it.get("choice") or "")
             if scope == "reviews":
@@ -78,8 +81,11 @@ def save(cfg, scope: str, items: list[dict]) -> dict:
                     continue
                 if choice == "group" or (choice and not choice_valid(cfg, rv, choice)):
                     raise ValueError(f"'{choice}' isn't a choice for a {rv['kind']} card")
-                m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=NULL, date_pick=? WHERE id=?",
-                             (choice or None, now, json.dumps(pick) if pick else None, rid))
+                move_to = str(it.get("move_to") or "") or None
+                if move_to and (rv["kind"] not in ("duplicate", "crop") or not move_to_valid(cfg, m.db, [rv], move_to)):
+                    raise ValueError(f"'{move_to}' isn't a place card {rid} can move photos to")
+                m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=NULL, date_pick=?, move_to=? "
+                             "WHERE id=?", (choice or None, now, json.dumps(pick) if pick else None, move_to, rid))
                 saved += 1
                 continue
             c = m.db.execute("SELECT * FROM conflicts WHERE id=?", (rid,)).fetchone()
@@ -101,7 +107,8 @@ def save(cfg, scope: str, items: list[dict]) -> dict:
         m.close()
 
 
-def _save_group(m, card_ids: list[int], keep: list[int], now: str, pick: dict | None = None) -> int:
+def _save_group(cfg, m, card_ids: list[int], keep: list[int], now: str, pick: dict | None = None,
+                move_to: str | None = None) -> int:
     cards = [m.db.execute("SELECT * FROM reviews WHERE id=?", (i,)).fetchone() for i in card_ids]
     cards = [c for c in cards if c is not None and c["status"] == "pending"]
     if not cards:
@@ -111,10 +118,12 @@ def _save_group(m, card_ids: list[int], keep: list[int], now: str, pick: dict | 
     photos = group_photos(cards)
     if keep and not set(keep) <= set(photos):
         raise ValueError("a kept photo isn't in that group")
+    if not move_to_valid(cfg, m.db, cards, move_to):
+        raise ValueError(f"'{move_to}' isn't a place this group can move photos to")
     for c in cards:
-        m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=?, date_pick=? WHERE id=?",
+        m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=?, date_pick=?, move_to=? WHERE id=?",
                      ("group" if keep else None, now, json.dumps(keep) if keep else None,
-                      json.dumps(pick) if pick else None, c["id"]))
+                      json.dumps(pick) if pick else None, move_to, c["id"]))
     return len(cards)
 
 
@@ -169,6 +178,8 @@ def status(cfg, scope: str, batch: str = "", field: str = "", page_size: int = 2
 def effects(rv, choice: str) -> tuple[set, set]:
     """(photos the choice moves, photos it keeps as the better copy)"""
     k = rv["kind"]
+    if k == "pdf":  # a PDF card (#125): not a photo in the manifest
+        return set(), set()
     if choice.startswith("move:"):
         return {rv["file_id"]}, set()
     if choice == "corrupt":
@@ -298,7 +309,8 @@ def _process_conflicts(cfg, batch: str, field: str, rows_out: list) -> None:
 
 def _apply_group(p, cards) -> str:
     """A group card (#108): every photo not kept is merged into the kept one ImagePipe recommends (or the first kept
-    one) and moved to 08-size-dup."""
+    one) and moved to 08-size-dup, or to the place picked on the card (#123). Photos kept together are recorded as
+    different photos, never matched again (Keep all: every one of them)."""
     from imagepipe.phase2 import meta
 
     photos = group_photos(cards)
@@ -309,7 +321,7 @@ def _apply_group(p, cards) -> str:
     target = rec if rec in kept else kept[0]
     if p.row(target) is None or p.row(target)["status"] == "excluded":
         raise Stale("the photo to keep was already moved by another card")
-    moved, skipped = [], 0
+    moved, skipped, went = [], 0, "08-size-dup"
     for fid in photos:
         if fid in kept:
             continue
@@ -321,13 +333,19 @@ def _apply_group(p, cards) -> str:
         sim = max((float(json.loads(c["detail"] or "{}").get("sim") or 0) for c in cards
                    if fid in (c["file_id"], c["other_id"])), default=0.0)
         before = last_conflict(p)
-        p.apply_duplicate(keep, meta.read_meta(p.tools.r, keep["current_path"]), lose,
-                          meta.read_meta(p.tools.r, lose["current_path"]), sim)
+        went = p.apply_duplicate(keep, meta.read_meta(p.tools.r, keep["current_path"]), lose,
+                                 meta.read_meta(p.tools.r, lose["current_path"]), sim, move_to=cards[0]["move_to"])
         settle_merge(p, target, before, json.loads(cards[0]["date_pick"] or "null"))
         moved.append(lose["pipeline_id"])
-    msg = (f"kept {', '.join(p.row(f)['pipeline_id'] for f in kept)}; {len(moved)} merged into "
-           f"{p.row(target)['pipeline_id']} and moved to 08-size-dup") + \
-        (f"; {skipped} already moved by another card" if skipped else "")
+    live = [f for f in kept if p.row(f) is not None and p.row(f)["status"] != "excluded"]
+    if len(live) > 1:
+        record_not_same(p, live)
+    if not moved and not skipped:
+        msg = f"kept all {len(kept)} - recorded as different photos, never matched again"
+    else:
+        msg = (f"kept {', '.join(p.row(f)['pipeline_id'] for f in kept)}; {len(moved)} merged into "
+               f"{p.row(target)['pipeline_id']} and moved to {went}") + \
+            (f"; {skipped} already moved by another card" if skipped else "")
     for c in cards:
         close_review(p, c, "group", note=msg[:300])
     return msg
@@ -350,7 +368,8 @@ def _process_reviews(cfg, batch: str, rows_out: list) -> None:
         in_group = {c["id"] for g in groups for c in g}
         todo = sorted((r for r in rows if r["id"] not in in_group),
                       key=lambda r: (ALBUM_LAST.get(r["choice"], 0) if r["kind"] == "album" else 0, r["kind"], r["id"]))
-        to_send = [r for r in todo if r["choice"] == "scansplitter"]
+        to_send = [r for r in todo if r["choice"] == "scansplitter" and r["kind"] != "pdf"]
+        pdf_send = [r for r in todo if r["choice"] == "scansplitter" and r["kind"] == "pdf"]
         todo = [r for r in todo if r["choice"] != "scansplitter"]
         with Progress(f"Review choices {batch or 'all batches'}", total=len(todo) + len(groups)) as prog:
             for g in groups:
@@ -419,6 +438,35 @@ def _process_reviews(cfg, batch: str, rows_out: list) -> None:
                         a.fetch(fprog)
                 except ScanSplitterDown as exc:
                     say(f"Split photos not fetched yet: {exc} (Run tab > Fetch split photos later)")
+        if pdf_send:
+            _resend_pdfs(cfg, p, pdf_send, out)
         p.m.finish_run(p.run_id, "finished", {})
     finally:
         p.close()
+
+
+def _resend_pdfs(cfg, p, cards, out) -> None:
+    """PDF cards chosen for ScanSplitter (#125): checked and sent again into a new project."""
+    from imagepipe.scansplitter import ScanSplitterDown
+    from imagepipe.triage.pdfcheck import PdfChecker
+
+    say(f"Sending {len(cards):,} PDF(s) to ScanSplitter again")
+    by_pdf = {json.loads(c["detail"] or "{}").get("pdf_check"): c for c in cards}
+    c = PdfChecker(cfg)
+    results: list = []
+    try:
+        with Progress("PDFs to ScanSplitter", total=len(by_pdf), unit="PDFs") as prog:
+            c.resend([k for k in by_pdf if k is not None], prog, results)
+    except ScanSplitterDown as exc:
+        done = {k for k, _o, _m in results}
+        for k, rv in by_pdf.items():
+            if k not in done:
+                out(rv, None, "scansplitter", "failed", exc)
+    finally:
+        c.db.close()
+    for k, ok, msg in results:
+        rv = by_pdf[k]
+        if ok:
+            close_review(p, rv, "scansplitter")
+            p.m.db.commit()
+        out(rv, None, "scansplitter", "done" if ok else "failed", msg)

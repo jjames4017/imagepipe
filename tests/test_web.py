@@ -456,3 +456,23 @@ def test_pump_keeps_the_final_mark(tmp_path):
            "returncode": None, "lines": [], "progress": {}}
     jr._pump(proc, job)
     assert job["lines"][:2] == ["[A] | 1/1 files (100.0%)", "=== Batch 2 ==="]
+
+
+def test_recheck_and_cleanup_jobs_and_settings():
+    """#124 / #125: the Re-check and ScanSplitter clean-up jobs, and the ScanSplitter delete settings."""
+    from imagepipe.tools import ConfigError, _parse_scansplitter
+    from imagepipe.web.schema import TOOLS
+    from imagepipe.web.server import build_argv
+
+    assert build_argv("recheck-reviews-dry", {}) == ["phase3", "recheck", "--scope", "reviews", "--dry-run"]
+    assert build_argv("recheck-conflicts", {}) == ["phase3", "recheck", "--scope", "conflicts"]
+    assert build_argv("ss-cleanup-dry", {}) == ["scansplitter-cleanup", "--dry-run"]
+    assert build_argv("ss-cleanup", {}) == ["scansplitter-cleanup"]
+    ss = next(t for t in TOOLS if t["key"] == "scansplitter")
+    keys = {f["key"]: f.get("default") for f in ss["fields"]}
+    assert keys["delete_finished"] is True and keys["delete_after_days"] == 30
+    t = _parse_scansplitter({"delete_finished": "false", "delete_after_days": "7"})
+    assert (t.delete_finished, t.delete_after_days) == (False, 7)
+    assert _parse_scansplitter({}).delete_finished is True
+    with pytest.raises(ConfigError):
+        _parse_scansplitter({"delete_after_days": "-1"})

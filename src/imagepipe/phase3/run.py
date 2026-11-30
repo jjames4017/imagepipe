@@ -85,7 +85,8 @@ DEST = {"screenshot": "06-screenshot", "meme": "07-meme-graphic"}
 CHOICES = {"classify": ("accept", "reject", "corrupt"), "small": ("accept", "reject", "corrupt"),
            "duplicate": ("accept", "swap", "reject", "corrupt", "group"),
            "crop": ("accept", "swap", "reject", "corrupt", "group"),
-           "album": ("scansplitter", "document", "ignore", "corrupt")}
+           "album": ("scansplitter", "document", "ignore", "corrupt"),
+           "pdf": ("scansplitter", "document", "ignore", "corrupt")}  # 0.9.10 (#125): PDF whose project went early
 DONE_STATUS = {"accept": "accepted", "swap": "swapped", "reject": "rejected", "document": "document",
                "ignore": "ignored", "scansplitter": "splitting", "corrupt": "corrupt", "group": "grouped"}
 KEEP_ONLY = ("reject", "ignore")  # choices that move nothing
@@ -110,6 +111,26 @@ def choice_valid(cfg, rv, choice: str) -> bool:
     return choice in CHOICES.get(rv["kind"], ())
 
 
+DUP_DEFAULT = "excluded/08-size-dup"
+
+
+def move_to_valid(cfg, db, rv_rows, key: str | None) -> bool:
+    """Where a duplicate/crop/group card sends the photos it moves (#123): 08-size-dup (the default), or any endpoint
+    in the Move to list (Settings > Endpoints) except the photos' own category (that would keep them)."""
+    if not key or key == DUP_DEFAULT:
+        return True
+    from imagepipe import endpoints
+
+    if key not in {e.key for e in endpoints.move_list(cfg)}:
+        return False
+    for rv in rv_rows:
+        for fid in (rv["file_id"], rv["other_id"]):
+            f = db.execute("SELECT category FROM files WHERE id=?", (fid,)).fetchone() if fid else None
+            if f is not None and key == f"sorted/{f[0] or 'images'}":
+                return False
+    return True
+
+
 class ServiceGone(Exception):
     """Ollama or imagepipe-ml stayed down longer than phase3.service_wait_minutes (#115): the run stops cleanly."""
 
@@ -124,10 +145,13 @@ def p3_schema(db) -> None:
     db.executescript(P3_SCHEMA)
     ensure_choice_columns(db)
     have = {r[1] for r in db.execute("PRAGMA table_info(reviews)")}
-    for col in ("note", "group_keep", "date_pick"):  # 0.9.7: why a card was closed (#111); a group's kept photos
-        # (#108); 0.9.8: the date/location to use when copies disagree, {"date": file id, "gps": file id} (#116)
+    for col in ("note", "group_keep", "date_pick", "move_to"):  # 0.9.7: why a card was closed (#111); a group's
+        # kept photos (#108); 0.9.8: the date/location to use when copies disagree, {"date": file id, "gps": file id}
+        # (#116); 0.9.10: where the photos a duplicate/crop/group card moves go (#123, None = 08-size-dup)
         if col not in have:
             db.execute(f"ALTER TABLE reviews ADD COLUMN {col} TEXT")
+    if "rules" not in have:  # 0.9.10 (#124): the rules version that made the card
+        db.execute("ALTER TABLE reviews ADD COLUMN rules INTEGER")
 BURST_SECONDS = 5
 PAGE_HOLDS_PHOTO = 0.7  # a crop covering less than this share of the bigger image: a photo on a page scan (#103)
 CROP_CHECKS = 3  # most similar 'same scene, different hash' candidates checked for a crop, per photo
@@ -582,11 +606,13 @@ class Phase3(Phase2):
 
     # -- doing it ---------------------------------------------------------------------------------
     def review(self, kind: str, r, proposal: str, detail: dict, auto: bool, other=None) -> None:
+        from imagepipe.phase3.recheck import review_rules
+
         self.m.db.execute("INSERT INTO reviews (kind, file_id, other_id, proposal, detail, auto, dry, status, batch, "
-                          "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          "created_at, rules) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                           (kind, r["id"], other["id"] if other is not None else None, proposal, json.dumps(detail),
                            1 if auto else 0, 1 if self.dry else 0, "dry" if self.dry else "pending", self.batch,
-                           self.m.now()))
+                           self.m.now(), review_rules(kind)))
         if not self.dry:
             self.flag(r["id"], "review", f"{kind}: {proposal}")
 
@@ -595,11 +621,23 @@ class Phase3(Phase2):
         mb = meta.read_meta(self.tools.r, b["current_path"])
         return ((a, ma), (b, mb)) if self.score(a, ma) >= self.score(b, mb) else ((b, mb), (a, ma))
 
-    def apply_duplicate(self, keep, kmd, lose, lmd, sim: float, reason: str = "08-size-dup") -> None:
+    def apply_duplicate(self, keep, kmd, lose, lmd, sim: float, reason: str = "08-size-dup",
+                        move_to: str | None = None) -> str:
+        """Merge `lose` into `keep` and move it to 08-size-dup - or to the endpoint picked on the card (#123), where
+        its metadata is still merged into the kept photo. Returns where it went."""
         self._merge_into(keep, kmd, [(lose, lmd)])
+        if move_to and move_to != DUP_DEFAULT:
+            from imagepipe import endpoints
+
+            d, why = endpoints.path_of(self.cfg, move_to)
+            self.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='album-page'", (lose["id"],))
+            self.exclude(self.row(lose["id"]), why, f"similar to {keep['pipeline_id']} ({sim:.1f}%), moved to "
+                         f"{move_to} on the Review tab", keeper_id=keep["pipeline_id"], dest_dir=d, similarity=sim)
+            return move_to
         self.exclude(self.row(lose["id"]), reason, f"similar to {keep['pipeline_id']} ({sim:.1f}%)",
                      keeper_id=keep["pipeline_id"], similarity=sim)
         self.add_copy(keep["id"], self.original_path(lose["id"]) or lose["current_path"], "duplicate", lose["id"])
+        return reason
 
     def batch_run(self, batch: str, done_batches: list[str], report_rows: list) -> None:
         self.batch = batch
@@ -934,7 +972,7 @@ def review_items(db, which: str = "pending", batch: str = "", undecided: bool = 
 
 
 def _file(db, fid):
-    r = db.execute("SELECT id, pipeline_id, current_path, width, height, status FROM files WHERE id=?",
+    r = db.execute("SELECT id, pipeline_id, current_path, width, height, status, category FROM files WHERE id=?",
                    (fid,)).fetchone() if fid else None
     return dict(r) if r else None
 
@@ -960,6 +998,7 @@ def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0,
                             "photos": [_file(m.db, f) for f in group_photos(cards)],
                             "recommended": group_recommended(m.db, cards), "keep": chosen,
                             "date_pick": json.loads(cards[0]["date_pick"] or "null"),
+                            "move_to": cards[0]["move_to"],
                             "details": [{"card": c["id"], "move": c["file_id"], "keep": c["other_id"],
                                          "kind": c["kind"], **json.loads(c["detail"] or "{}")} for c in cards]})
                 continue
@@ -968,13 +1007,15 @@ def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0,
                         "proposal_key": endpoint_key(rv["proposal"]) if rv["kind"] == "classify" else None,
                         "auto": bool(rv["auto"]), "dry": bool(rv["dry"]), "status": rv["status"], "batch": rv["batch"],
                         "choice": rv["choice"], "decided_at": rv["decided_at"], "note": rv["note"],
-                        "date_pick": json.loads(rv["date_pick"] or "null"),
+                        "date_pick": json.loads(rv["date_pick"] or "null"), "move_to": rv["move_to"],
                         "detail": json.loads(rv["detail"] or "{}"),
                         "file": _file(m.db, rv["file_id"]), "other": _file(m.db, rv["other_id"])})
         from imagepipe import endpoints
 
         move = [{"key": e.key, "label": e.label} for e in endpoints.move_list(cfg)] if cfg.triage is not None else []
-        return {"total": len(items), "items": out, "move_list": move}
+        from imagepipe.phase3.recheck import outdated_count
+
+        return {"total": len(items), "items": out, "move_list": move, "outdated": outdated_count(m.db, "reviews")}
     finally:
         m.close()
 
@@ -1001,6 +1042,8 @@ def apply_review(p: Phase3, rv, action: str) -> str:
         raise ValueError("album pages for ScanSplitter and group cards are done with the batch")
     if rv["status"] != "pending":
         raise ValueError("That review isn't waiting any more")
+    if rv["kind"] == "pdf":
+        return apply_pdf(p, rv, action)
     f = p.row(rv["file_id"])
     gone = f is None or f["status"] == "excluded"
     if gone and action in KEEP_ONLY:  # nothing to do: another card moved the photo already (#111)
@@ -1037,10 +1080,11 @@ def apply_review(p: Phase3, rv, action: str) -> str:
                 raise Stale("the copy that would be kept was already moved by another card")
             det = json.loads(rv["detail"] or "{}")
             before = last_conflict(p)
-            p.apply_duplicate(keep, meta.read_meta(p.tools.r, keep["current_path"]), f,
-                              meta.read_meta(p.tools.r, f["current_path"]), float(det.get("sim") or 0))
+            went = p.apply_duplicate(keep, meta.read_meta(p.tools.r, keep["current_path"]), f,
+                                     meta.read_meta(p.tools.r, f["current_path"]), float(det.get("sim") or 0),
+                                     move_to=rv["move_to"])
             settled = settle_merge(p, keep["id"], before, json.loads(rv["date_pick"] or "null"))
-            msg = f"merged into {keep['pipeline_id']} and moved to 08-size-dup" + \
+            msg = f"merged into {keep['pipeline_id']} and moved to {went}" + \
                 (f" ({', '.join(settled)})" if settled else "")
         elif rv["kind"] == "small":
             p.exclude(f, "09-small-no-match", "accepted on the Review tab")
@@ -1051,11 +1095,17 @@ def apply_review(p: Phase3, rv, action: str) -> str:
             raise Stale("the other copy was already moved by another card")
         det = json.loads(rv["detail"] or "{}")
         before = last_conflict(p)
-        p.apply_duplicate(f, meta.read_meta(p.tools.r, f["current_path"]), lose,
-                          meta.read_meta(p.tools.r, lose["current_path"]), float(det.get("sim") or 0))
+        went = p.apply_duplicate(f, meta.read_meta(p.tools.r, f["current_path"]), lose,
+                                 meta.read_meta(p.tools.r, lose["current_path"]), float(det.get("sim") or 0),
+                                 move_to=rv["move_to"])
         settled = settle_merge(p, f["id"], before, json.loads(rv["date_pick"] or "null"))
-        msg = f"kept {f['pipeline_id']}; {lose['pipeline_id']} merged into it and moved to 08-size-dup" + \
+        msg = f"kept {f['pipeline_id']}; {lose['pipeline_id']} merged into it and moved to {went}" + \
             (f" ({', '.join(settled)})" if settled else "")
+    elif action == "reject" and rv["kind"] in ("duplicate", "crop"):  # Keep both: different photos (#123)
+        other = p.row(rv["other_id"])
+        if other is not None:
+            record_not_same(p, [f["id"], other["id"]])
+        msg = "kept both - recorded as different photos, never matched again"
     elif action == "document":  # an album page that is really a document
         p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='album-page'", (f["id"],))
         d, reason = p.dest_dir("documents")
@@ -1067,6 +1117,51 @@ def apply_review(p: Phase3, rv, action: str) -> str:
         msg = "kept as a photo - not asked about again"
     close_review(p, rv, action)
     return msg
+
+
+def apply_pdf(p, rv, action: str) -> str:
+    """A PDF card (#125) - its ScanSplitter project was deleted before it finished: Document (stays in
+    sorted/documents, never checked again), Ignore (left where it is), Corrupt (to quarantine/corrupt). ScanSplitter
+    (send again) is done with the batch."""
+    from imagepipe.triage.pdfcheck import PdfChecker
+
+    det = json.loads(rv["detail"] or "{}")
+    c = PdfChecker(p.cfg)
+    try:
+        row = c.db.db.execute("SELECT * FROM pdf_checks WHERE id=?", (det.get("pdf_check"),)).fetchone()
+        if row is None:
+            raise Stale("there's no record of that PDF any more")
+        pdf = Path(row["final_path"] or row["path"])
+        if not pdf.is_file():
+            raise Stale(f"the PDF isn't at {pdf} any more")
+        key = Path(row["path"])
+        if action == "document":
+            c.save(key, verdict="document", state="done", note="marked a document on the Review tab")
+            msg = "kept in sorted/documents as a document"
+        elif action == "ignore":
+            c.save(key, state="done", note="ignored on the Review tab - left where it is")
+            msg = "left where it is"
+        else:  # corrupt
+            documents = c.tc.bucket_dir("documents")
+            dest = c.move(pdf, c.tc.bucket_dir("quarantine/corrupt"), "pdf-corrupt", "marked corrupt on the Review tab",
+                          flat=not pdf.is_relative_to(documents))
+            c.save(key, state="done", final_path=str(dest), note="marked corrupt on the Review tab")
+            msg = "moved to quarantine/corrupt"
+    finally:
+        c.db.close()
+    close_review(p, rv, action)
+    return msg
+
+
+def record_not_same(p, ids: list[int]) -> int:
+    """Every pair of these photos is a different photo: never matched as duplicates again (#116, #123)."""
+    n = 0
+    ids = sorted(set(ids))
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            n += p.m.db.execute("INSERT OR IGNORE INTO not_same (a_id, b_id, created_at) VALUES (?, ?, ?)",
+                                (a, b, p.m.now())).rowcount
+    return n
 
 
 def settle_merge(p, keeper_id: int, before: int, pick: dict | None) -> list[str]:
