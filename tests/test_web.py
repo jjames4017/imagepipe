@@ -326,6 +326,66 @@ def test_write_failed_conflict_via_web(tmp_path, monkeypatch):
     assert list((stack / "sorted" / "excluded" / "17-write-failed").iterdir())
 
 
+def test_conflicts_staged_choices_then_process(tmp_path, monkeypatch):
+    """0.9.6: a choice is only saved (similar ones too); Process batch refuses while one has no choice."""
+    import shutil as _sh
+
+    if _sh.which("exiftool") is None:
+        pytest.skip("exiftool not installed")
+    from tests.test_phase2 import jpeg, make_cfg
+
+    from imagepipe.phase2.run import run_phase2
+    from imagepipe.phase3 import decisions
+    from imagepipe.web.server import build_argv
+
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    images = stack / "sorted" / "images"
+    images.mkdir(parents=True)
+    for n, col in (("d", (200, 10, 10)), ("e", (10, 200, 10)), ("f", (10, 10, 200))):
+        (images / f"{n}.jpg").write_bytes(jpeg(date="2020:01:05 14:00:00", color=col))
+        (images / f"{n}.jpg.json").write_text(json.dumps({"title": f"{n}.jpg",
+                                                          "photoTakenTime": {"timestamp": "1578196800"}}))
+    run_phase2(cfg)
+    app = App(cfg.path)
+    rows = app.conflicts({})["rows"]
+    assert len(rows) == 3 and rows[0]["similar"] == 2 and rows[0]["choice"] is None
+    batch = rows[0]["batch"]
+    with pytest.raises(ValueError):
+        decisions.save(cfg, "conflicts", [{"id": rows[0]["id"], "choice": "nope"}])
+    decisions.save(cfg, "conflicts", [{"id": rows[0]["id"], "choice": "takeout"}])
+    st = decisions.status(cfg, "conflicts", batch)
+    assert (st["total"], st["decided"], st["undecided_pages"]) == (3, 1, [1])
+    assert app.conflicts({"undecided": "1"})["total"] == 2
+    with pytest.raises(decisions.NotReady, match="2 of 3"):
+        decisions.process(cfg, "conflicts", batch)
+    assert app.meta()["conflicts_pending"] == 3                         # nothing written
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        out = post(base, "/api/decisions/save", {"scope": "conflicts",
+                                                 "items": [{"id": rows[0]["id"], "choice": "takeout", "similar": True}]})
+        assert out["similar"] == 2
+        st = get(base, f"/api/decisions/status?scope=conflicts&batch={batch}&page_size=25")
+        assert st["undecided"] == 0 and st["batches"] == [{"name": batch, "total": 3, "decided": 3}]
+        assert "error" in post(base, "/api/conflicts/resolve", {"id": rows[0]["id"], "choice": "takeout"})
+        with urllib.request.urlopen(f"{base}/api/thumb?file_id={rows[0]['file_id']}&size=1080", timeout=30) as r:
+            from PIL import Image as _Im
+            import io as _io
+
+            assert max(_Im.open(_io.BytesIO(r.read())).size) == 1080
+    finally:
+        httpd.shutdown()
+    res = decisions.process(cfg, "conflicts", batch)
+    assert (res["done"], res["failed"]) == (3, 0) and app.meta()["conflicts_pending"] == 0
+    assert build_argv("process-conflicts", {"batch": batch, "field": "date"}) == \
+        ["phase3", "process", "--scope", "conflicts", "--batch", batch, "--field", "date"]
+    assert build_argv("process-reviews", {}) == ["phase3", "process", "--scope", "reviews"]
+    assert build_argv("album-fetch", {}) == ["phase3", "fetch-albums"]
+    with pytest.raises(ValueError):
+        build_argv("process-reviews", {"batch": "../x"})
+
+
 def test_id_prefix_change_keeps_old_prefix_recognised(web):
     from imagepipe import ids
 

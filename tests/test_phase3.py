@@ -387,28 +387,154 @@ def album_page(seed: int) -> Image.Image:
     return page
 
 
+@pytest.fixture
+def fake_scansplitter():
+    from tests.test_pdfcheck import FakeSS
+
+    class Plan(dict):  # every uploaded page: two photos found, no checks
+        def __missing__(self, key):
+            return [([(1000, 1300), (1000, 1300)], [])]
+
+    FakeSS.projects, FakeSS.jobs, FakeSS.plan = {}, {}, Plan()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeSS)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}", FakeSS
+    httpd.shutdown()
+
+
 @needs_exiftool
-def test_album_pages_are_flagged_not_crops(tmp_path, monkeypatch):
+def test_album_pages_staged_choices_and_scansplitter(tmp_path, monkeypatch, fake_scansplitter):
+    """Album pages: ScanSplitter / Document / Ignore are only chosen; Process batch refuses until every card has
+    a choice, then sends the ScanSplitter pages (one project per batch) and fetches their photos with the page's
+    metadata; the page goes to excluded/album-page-split."""
+    from imagepipe.phase3 import decisions
+    from imagepipe.tools import ScanSplitterTool
+
+    url, ss = fake_scansplitter
     cfg, stack, fake = setup(tmp_path, monkeypatch)
+    cfg.tools.scansplitter = ScanSplitterTool(url=url)
     try:
         img = stack / "sorted" / "images" / "albums"
         save(album_page(5), img / "page1.jpg", model="Perfection V600")
+        exif_set(img / "page1.jpg", "-XMP-dc:Subject=Grandma", "-XMP-dc:Description=Album 3, page 1")
         save(album_page(6), img / "page2.jpg", model="Perfection V600", date="2015:06:14 10:05:00")
+        save(album_page(7), img / "page3.jpg", model="Perfection V600", date="2015:06:14 10:06:00")
         run_phase2(cfg)
         dry = run_phase3(cfg, dry_run=True)
-        assert dry["stats"].get("would-review:album-page") == 2
-        assert {i["kind"] for i in list_reviews(cfg, "dry")["items"]} == {"album"}
+        assert dry["stats"].get("would-review:album-page") == 3
         run_phase3(cfg)
         pend = list_reviews(cfg, "pending")["items"]
-        assert [i["kind"] for i in pend] == ["album", "album"]
-        assert decide(cfg, pend[0]["id"], "accept")["message"].startswith("kept as an album page")
-        assert decide(cfg, pend[1]["id"], "reject")["message"].startswith("not an album page")
+        assert [i["kind"] for i in pend] == ["album"] * 3
+        by_name = {}
         m = Manifest(cfg.manifest, cfg.tz)
-        flags = {(r[0], r[1]) for r in m.db.execute("SELECT file_id, flag FROM flags WHERE flag LIKE '%album%'")}
+        for it in pend:
+            by_name[m.db.execute("SELECT rel_path FROM files WHERE id=?", (it["file"]["id"],)).fetchone()[0]
+                    .rsplit("/", 1)[-1]] = it
         m.close()
-        assert {f for _i, f in flags} == {"album-page", "not-album-page"}
+        p1, p2, p3 = by_name["page1.jpg"], by_name["page2.jpg"], by_name["page3.jpg"]
+        with pytest.raises(ValueError, match="isn't a choice"):
+            decisions.save(cfg, "reviews", [{"id": p1["id"], "choice": "accept"}])
+        decisions.save(cfg, "reviews", [{"id": p1["id"], "choice": "scansplitter"}, {"id": p2["id"], "choice": "ignore"}])
+        st = decisions.status(cfg, "reviews", p1["batch"])
+        assert (st["total"], st["decided"], st["undecided_pages"]) == (3, 2, [1])
+        assert list_reviews(cfg, "pending", undecided=True)["total"] == 1
+        with pytest.raises(decisions.NotReady, match="1 of 3"):
+            decisions.process(cfg, "reviews", p1["batch"])
+        assert len(list((stack / "imagepipe" / "processing").rglob("*.jpg"))) == 3      # nothing moved
+        decisions.save(cfg, "reviews", [{"id": p3["id"], "choice": "document"}])
+        res = decisions.process(cfg, "reviews", p1["batch"])
+        assert (res["done"], res["failed"]) == (3, 0)
+        # one project for the batch, the page approved automatically and its two photos fetched
+        assert len(ss.projects) == 1 and next(iter(ss.projects.values()))["name"].endswith(p1["batch"])
+        photos = sorted((stack / "sorted" / "images" / "album-pages").rglob("*.jpg"))
+        assert len(photos) == 2 and all(f.name.startswith("album-IP") for f in photos)
+        from imagepipe.exiftool import ExifTool
+
+        et = ExifTool(read=True)
+        tags = et.read(str(photos[0]), ("-XMP-dc:Subject", "-XMP-dc:Description", "-XMP-dc:Source",
+                                        "-XMP-dc:Identifier", "-XMP-xmpMM:PreservedFileName", "-Model"))
+        et.close()
+        assert tags.get("Subject") in ("Grandma", ["Grandma"]) and tags.get("Description") == "Album 3, page 1"
+        assert tags.get("Source") == p1["file"]["pipeline_id"] and not tags.get("Identifier")
+        assert tags.get("PreservedFileName") == "page1.jpg" and tags.get("Model") == "Perfection V600"
+        assert len(list((stack / "sorted" / "excluded" / "album-page-split").iterdir())) == 1
+        assert len(list((stack / "sorted" / "documents").rglob("*.jpg"))) == 1
+        m = Manifest(cfg.manifest, cfg.tz)
+        flags = {r[0] for r in m.db.execute("SELECT flag FROM flags WHERE file_id=?", (p2["file"]["id"],))}
+        page1 = m.db.execute("SELECT status, excluded_reason FROM files WHERE id=?", (p1["file"]["id"],)).fetchone()
+        split = m.db.execute("SELECT status, photos FROM album_splits").fetchone()
+        m.close()
+        assert "not-album-page" in flags and "album-page" not in flags
+        assert page1[0] == "excluded" and page1[1].startswith("album-page-split")
+        assert split[0] == "split" and len(json.loads(split[1])) == 2
+        assert {i["status"] for i in list_reviews(cfg, "done")["items"]} == {"split", "ignored", "document"}
+        # the photos are picked up as new photos by the next phase 2 run
+        run_phase2(cfg)
+        m = Manifest(cfg.manifest, cfg.tz)
+        n = m.db.execute("SELECT COUNT(*) FROM files WHERE rel_path LIKE 'album-pages/%'").fetchone()[0]
+        m.close()
+        assert n == 2
     finally:
         fake.close()
+
+
+@needs_exiftool
+def test_album_page_waits_for_approval_and_no_photos_stays_a_photo(tmp_path, monkeypatch, fake_scansplitter):
+    from imagepipe.phase3 import albums, decisions
+    from imagepipe.tools import ScanSplitterTool
+
+    url, ss = fake_scansplitter
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    cfg.tools.scansplitter = ScanSplitterTool(url=url, approval="review")
+    try:
+        img = stack / "sorted" / "images" / "albums"
+        save(album_page(8), img / "page1.jpg", model="Perfection V600")
+        run_phase2(cfg)
+        run_phase3(cfg)
+        it = list_reviews(cfg, "pending")["items"][0]
+        decisions.save(cfg, "reviews", [{"id": it["id"], "choice": "scansplitter"}])
+        assert decisions.process(cfg, "reviews")["done"] == 1
+        assert albums.run_fetch(cfg).get("pages-waiting") == 1            # you haven't approved it yet
+        m = Manifest(cfg.manifest, cfg.tz)
+        assert m.db.execute("SELECT status FROM files WHERE id=?", (it["file"]["id"],)).fetchone()[0] == "splitting"
+        m.close()
+        proj = next(iter(ss.projects.values()))
+        proj["scans"][0].update(status="approved", boxes=[])                # approved with every photo taken out
+        assert albums.run_fetch(cfg).get("pages-no-photos") == 1
+        m = Manifest(cfg.manifest, cfg.tz)
+        st = m.db.execute("SELECT status FROM files WHERE id=?", (it["file"]["id"],)).fetchone()[0]
+        flag = m.db.execute("SELECT 1 FROM flags WHERE file_id=? AND flag='not-album-page'",
+                            (it["file"]["id"],)).fetchone()
+        m.close()
+        assert st in ("processed", "pending-conflict") and flag
+    finally:
+        fake.close()
+
+
+def test_face_regions_follow_their_photo():
+    from imagepipe.phase3.albums import Albums
+
+    def jpg(w, h):
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h)).save(buf, "JPEG")
+        return buf.getvalue()
+
+    a = Albums.__new__(Albums)
+    scan = {"width": 2000, "height": 1000, "boxes": [{"x": 0, "y": 0, "width": 1000, "height": 1000},
+                                                    {"x": 1000, "y": 0, "width": 1000, "height": 1000}]}
+    md = {"orientation": 1, "regions": {"RegionList": [
+        {"Name": "Ann", "Type": "Face", "Area": {"X": 0.75, "Y": 0.5, "W": 0.05, "H": 0.1, "Unit": "normalized"}}]}}
+    photos = [("a_1.jpg", jpg(500, 500)), ("a_2.jpg", jpg(500, 500))]
+    faces, notes = a.face_plan(md, scan, photos)
+    assert faces[0] is None and notes == []
+    area = faces[1]["RegionList"][0]["Area"]
+    assert (area["X"], area["Y"], area["W"], area["H"]) == (0.5, 0.5, 0.1, 0.1)
+    assert faces[1]["AppliedToDimensions"] == {"W": 500, "H": 500, "Unit": "pixel"}
+    turned = [("a_1.jpg", jpg(500, 500)), ("a_2.jpg", jpg(500, 250))]   # not the shape of its box: turned/cut
+    faces, notes = a.face_plan(md, scan, turned)
+    assert faces is None and "left out" in notes[0]
+    faces, notes = a.face_plan(dict(md, orientation=6), scan, photos)
+    assert faces is None and "rotated" in notes[0]
 
 
 def test_album_page_with_touching_prints_off_the_edge(tmp_path):
@@ -509,3 +635,33 @@ def test_who_gets_the_album_question_and_ollama_decides(tmp_path, monkeypatch):
         assert not res["stats"].get("would-review:album-page")        # Ollama said 1 for both: not album pages
     finally:
         fake.close()
+
+
+def test_clashing_choices_are_listed():
+    import sqlite3
+
+    from imagepipe.phase3.decisions import clashes
+
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, pipeline_id TEXT)")
+    db.executemany("INSERT INTO files VALUES (?, ?)", [(1, "IPA"), (2, "IPB"), (3, "IPC")])
+    dup = {"id": 10, "kind": "duplicate", "file_id": 1, "other_id": 2, "choice": "accept"}   # moves 1, keeps 2
+    cls = {"id": 11, "kind": "classify", "file_id": 2, "other_id": None, "choice": "accept"}  # moves 2
+    ok = {"id": 12, "kind": "classify", "file_id": 3, "other_id": None, "choice": "reject"}
+    out = clashes(db, [dup, cls, ok])
+    assert out == [{"file_id": 2, "pipeline_id": "IPB", "cards": [10, 11],
+                    "why": "moved by one card and kept as the better copy by another"}]
+    assert clashes(db, [dup, dict(cls, choice="reject"), ok]) == []
+    swap = {"id": 13, "kind": "crop", "file_id": 3, "other_id": 1, "choice": "swap"}          # moves 1 too
+    assert clashes(db, [dup, swap])[0]["why"] == "moved by more than one card"
+
+
+def test_safety_net_only_for_a_photo_on_a_paper_page():
+    """#103: a crop covering under 70% of a page scan keeps the photo - only when the bigger one is a sheet of
+    paper (A4/Letter, 2,400 px short edge); a camera photo and its crop keep the usual rule."""
+    from imagepipe.phase3.run import paper_page
+
+    assert paper_page({"width": 2480, "height": 3508}) and paper_page({"width": 7014, "height": 4960})
+    assert paper_page({"width": 2550, "height": 3300})                 # Letter at 300 dpi
+    assert not paper_page({"width": 4032, "height": 3024})             # a phone photo
+    assert not paper_page({"width": 1240, "height": 1754})             # A4 shape, too small for a page scan

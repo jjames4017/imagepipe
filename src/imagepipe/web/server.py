@@ -56,6 +56,9 @@ JOBS = {
     "ppexport": "PhotoPrism export (copies files)",
     "phase3-dry": "Phase 3 (dry run)",
     "phase3-run": "Phase 3 (moves files)",
+    "process-reviews": "Review: process batch",
+    "process-conflicts": "Conflicts: process batch",
+    "album-fetch": "Fetch split photos (album pages)",
     "phase2-find": "Phase 2: find photos and make batches",
     "phase2-run": "Phase 2: run batches (stages 1, 2, 4)",
     "phase2-ready-check": "Phase 2: ready check",
@@ -126,6 +129,21 @@ def build_argv(job: str, opts: dict) -> list[str]:
         if count and not (count.isdigit() and int(count) > 0):
             raise ValueError("Number of batches must be a whole number above 0, or 'all'")
         return argv + (["--count", count] if count else [])
+    if job in ("process-reviews", "process-conflicts"):
+        argv = ["phase3", "process", "--scope", job.split("-", 1)[1]]
+        batch = str(opts.get("batch") or "").strip()
+        if batch:
+            if not all(c.isalnum() or c == "-" for c in batch):
+                raise ValueError("A batch name has only letters, digits and hyphens")
+            argv += ["--batch", batch]
+        field = str(opts.get("field") or "").strip()
+        if field:
+            if field not in ("date", "gps", "write"):
+                raise ValueError("Unknown conflict kind")
+            argv += ["--field", field]
+        return argv
+    if job == "album-fetch":
+        return ["phase3", "fetch-albums"]
     if job in ("phase2-recheck-dry", "phase2-recheck"):
         return ["phase2", "recheck-pixel-dups"] + (["--dry-run"] if job == "phase2-recheck-dry" else [])
     if job == "phase2-run":
@@ -447,7 +465,8 @@ class App:
                 return {"rows": [], "total": 0, "pending": {}}
             with db:
                 return cf.listing(db, q.get("status") or "pending", q.get("field") or "",
-                                  min(int(q.get("limit") or 25), 200), int(q.get("offset") or 0))
+                                  min(int(q.get("limit") or 25), 200), int(q.get("offset") or 0),
+                                  q.get("batch") or "", q.get("undecided") in ("1", "true"))
         except sqlite3.OperationalError:
             return {"rows": [], "total": 0, "pending": {}}
 
@@ -478,8 +497,8 @@ class App:
             tools.close()
             m.close()
 
-    def thumb(self, file_id: int) -> bytes | None:
-        """A small JPEG of a manifest file (for the Conflicts tab)."""
+    def thumb(self, file_id: int, size: int = 360) -> bytes | None:
+        """A small JPEG of a manifest file (Conflicts and Review tabs; size 1080 for the enlarged view)."""
         import io
 
         from PIL import Image
@@ -504,7 +523,7 @@ class App:
             src = io.BytesIO(res.stdout)
         try:
             with Image.open(src) as im:
-                im.thumbnail((360, 360))
+                im.thumbnail((size, size))
                 buf = io.BytesIO()
                 im.convert("RGB").save(buf, "JPEG", quality=80)
                 return buf.getvalue()
@@ -722,9 +741,15 @@ def make_handler(app: App):
                     from imagepipe.phase3.run import list_reviews
 
                     self._json(list_reviews(app.cfg(), q.get("which") or "pending",
-                                            min(int(q.get("limit") or 100), 500), int(q.get("offset") or 0)))
+                                            min(int(q.get("limit") or 100), 500), int(q.get("offset") or 0),
+                                            q.get("batch") or "", q.get("undecided") in ("1", "true")))
+                elif url.path == "/api/decisions/status":
+                    from imagepipe.phase3.decisions import status
+
+                    self._json(status(app.cfg(), q.get("scope") or "", q.get("batch") or "", q.get("field") or "",
+                                      int(q.get("page_size") or 25)))
                 elif url.path == "/api/thumb":
-                    body = app.thumb(int(q.get("file_id") or 0))
+                    body = app.thumb(int(q.get("file_id") or 0), 1080 if q.get("size") == "1080" else 360)
                     if body is None:
                         return self._json({"error": "no picture"}, HTTPStatus.NOT_FOUND)
                     self.send_response(HTTPStatus.OK)
@@ -791,15 +816,10 @@ def make_handler(app: App):
                         raise RuntimeError("A job is running. Wait for it to finish (or stop it) before moving files.")
                     self._json(manual.move_files(app.cfg(), [int(i) for i in body.get("ids") or []],
                                                  str(body.get("dest") or "")))
-                elif url.path == "/api/conflicts/resolve":
-                    self._json(app.resolve_conflict(body))
-                elif url.path == "/api/reviews/decide":
-                    from imagepipe.phase3.run import decide
+                elif url.path == "/api/decisions/save":
+                    from imagepipe.phase3.decisions import save
 
-                    job = app.runner.job
-                    if job is not None and job["status"] in ACTIVE:
-                        raise RuntimeError("A job is running. Wait for it to finish (or stop it) before deciding.")
-                    self._json(decide(app.cfg(), int(body.get("id") or 0), str(body.get("action") or "")))
+                    self._json(save(app.cfg(), str(body.get("scope") or ""), list(body.get("items") or [])))
                 elif url.path == "/api/reports/delete":
                     self._json(app.delete_reports(body.get("paths") or [], everything=bool(body.get("all"))))
                 else:

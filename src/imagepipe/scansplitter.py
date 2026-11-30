@@ -78,11 +78,21 @@ class ScanSplitter:
 
     def add_pdf(self, pid: str, path: Path) -> list[dict]:
         """Upload one PDF; ScanSplitter makes one scan per page and starts detection."""
+        return self.add_file(pid, path, "application/pdf")
+
+    def add_image(self, pid: str, path: Path) -> list[dict]:
+        """Upload one scanned image (an album page); ScanSplitter makes one scan and starts detection."""
+        ext = Path(path).suffix.lower().lstrip(".")
+        ctype = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "tif": "image/tiff",
+                 "tiff": "image/tiff", "webp": "image/webp", "bmp": "image/bmp"}.get(ext, "application/octet-stream")
+        return self.add_file(pid, path, ctype)
+
+    def add_file(self, pid: str, path: Path, content_type: str) -> list[dict]:
         boundary = uuid.uuid4().hex
         name = Path(path).name.replace('"', "_")
         body = io.BytesIO()
         body.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{name}\"\r\n"
-                   "Content-Type: application/pdf\r\n\r\n".encode("utf-8", "replace"))
+                   f"Content-Type: {content_type}\r\n\r\n".encode("utf-8", "replace"))
         body.write(Path(path).read_bytes())
         body.write(f"\r\n--{boundary}--\r\n".encode())
         res = self._call("POST", f"/api/projects/{pid}/scans?detect=true", data=body.getvalue(),

@@ -154,6 +154,19 @@ CREATE TABLE IF NOT EXISTS flags (
 CREATE INDEX IF NOT EXISTS idx_flags_flag ON flags (flag);
 """
 
+def ensure_choice_columns(db) -> None:
+    """Choices saved on the Review and Conflicts tabs but not yet processed (0.9.6): `choice` and `choice_at` on
+    the conflicts and reviews tables (reviews only once phase 3 has made that table)."""
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for t in ("conflicts", "reviews"):
+        if t not in tables:
+            continue
+        have = {r[1] for r in db.execute(f"PRAGMA table_info({t})")}
+        for col in ("choice", "choice_at"):
+            if col not in have:
+                db.execute(f"ALTER TABLE {t} ADD COLUMN {col} TEXT")
+
+
 CATALOGUE_COLUMNS = (
     "top_folder", "size", "mtime", "ext", "kind", "mime", "ext_mismatch", "sha256",
     "width", "height", "has_exif", "camera_make", "camera_model", "date_taken",
@@ -195,6 +208,7 @@ class Manifest:
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_files_pixel ON files (pixel_hash)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_files_sha_written ON files (sha256_written)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_files_pid ON files (pipeline_id)")
+        ensure_choice_columns(self.db)
         self.db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         self.db.commit()
 
