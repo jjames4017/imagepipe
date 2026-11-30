@@ -219,6 +219,7 @@ def listing(db, status: str = "pending", field: str = "", limit: int = 50, offse
         d["recommended"] = json.loads(d["recommended"]) if d["recommended"] else None
         d["chosen"] = json.loads(d["chosen"]) if d["chosen"] else None
         d.setdefault("choice", None)
+        d["notsame"] = bool(merged_similar(db, r)) if d["status"] == "pending" else False
         d["similar"] = sigs.get(d["signature"], 1) - (1 if d["status"] == "pending" else 0)
         out.append(d)
     counts = {r[0]: r[1] for r in db.execute("SELECT field, COUNT(*) FROM conflicts WHERE status='pending' "
@@ -226,8 +227,26 @@ def listing(db, status: str = "pending", field: str = "", limit: int = 50, offse
     return {"rows": out, "total": total, "pending": counts}
 
 
-def choice_ok(conflict, choice: str) -> bool:
-    """Is `choice` one of this conflict's options? (date/gps: a value or 'recommended'; write: an option key)"""
+def merged_similar(db, conflict) -> list[int]:
+    """Copies in a date/location conflict that were merged into the photo as similar duplicates (in 08-size-dup):
+    the ones 'Not the same photo - keep both' would bring back (#116)."""
+    if conflict["field"] not in ("date", "gps"):
+        return []
+    out = []
+    for x in json.loads(conflict["candidates"]):
+        fid = x.get("file_id")
+        if fid and fid != conflict["file_id"]:
+            r = db.execute("SELECT status, excluded_reason FROM files WHERE id=?", (fid,)).fetchone()
+            if r and r[0] == "excluded" and (r[1] or "").startswith("08-size-dup"):
+                out.append(fid)
+    return out
+
+
+def choice_ok(conflict, choice: str, db=None) -> bool:
+    """Is `choice` one of this conflict's options? (date/gps: a value, 'recommended', or 'notsame' when a copy was
+    merged as a similar duplicate; write: an option key)"""
+    if choice == "notsame":
+        return db is not None and bool(merged_similar(db, conflict))
     if conflict["field"] == "write":
         return choice in {o["key"] for o in json.loads(conflict["candidates"])}
     return _pick(conflict, choice) is not None

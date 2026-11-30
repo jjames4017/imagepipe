@@ -426,7 +426,8 @@ def cmd_phase3_run(cfg, args) -> int:
     if res["status"] == "finished":
         notify.send(cfg.notify, "finished", f"{name} finished{after}", body, "success")
         return 0
-    notify.send(cfg.notify, "error", f"{name} interrupted{after}", body, "warning")
+    word = "stopped - Ollama or imagepipe-ml not answering" if res["status"] == "stopped" else "interrupted"
+    notify.send(cfg.notify, "error", f"{name} {word}{after}", body, "warning")
     return 130
 
 

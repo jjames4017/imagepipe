@@ -19,6 +19,7 @@ class Phase3Config:
     workers: int = 6                  # threads preparing images
     use_ollama: bool = True           # ask Ollama about unsure images (if it is set up)
     album_score: float = 0.05         # camera photos with this album/collage score (0-100) or more get the album question
+    service_wait_minutes: int = 60    # Ollama / imagepipe-ml down: wait and retry this long before stopping (#115)
 
 
 def parse_phase3(data) -> Phase3Config:
@@ -43,6 +44,7 @@ def parse_phase3(data) -> Phase3Config:
             workers=int(data.get("workers", d.workers)),
             use_ollama=bool(data.get("use_ollama", d.use_ollama)),
             album_score=float(data.get("album_score", d.album_score)),
+            service_wait_minutes=int(data.get("service_wait_minutes", d.service_wait_minutes)),
         )
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"phase3: {exc}") from exc
