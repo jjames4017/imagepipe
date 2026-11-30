@@ -61,7 +61,7 @@ COPY_TAGS = ("-XMP-dc:Subject", "-IPTC:Keywords", "-XMP-lr:HierarchicalSubject",
 
 
 # pages still followed in ScanSplitter: sent and not exported yet, or exported in the last 30 days (approved again?)
-LIVE = "(status='sent' OR (status='split' AND exported_at >= ?))"
+LIVE = "(status='sent' OR (status='split' AND exported_at >= ?)) AND project NOT IN (SELECT project FROM ss_projects)"
 
 
 def recent(m) -> str:
@@ -80,7 +80,10 @@ def say(msg: str) -> None:
 
 
 def ensure(db) -> None:
+    from imagepipe.sscleanup import ensure as ss_ensure
+
     db.executescript(SCHEMA)
+    ss_ensure(db)
     have = {r[1] for r in db.execute("PRAGMA table_info(album_splits)")}
     for col, kind in SPLIT_COLUMNS.items():
         if col not in have:
@@ -263,11 +266,12 @@ class Albums:
             live = self.live(pid)
         except ScanSplitterError as exc:
             if "HTTP 404" in str(exc):
-                if row["status"] == "sent":
-                    self.m.db.execute("UPDATE album_splits SET status='error', note=? WHERE id=?",
-                                      (f"ScanSplitter project {pid} no longer exists", row["id"]))
-                    self.m.db.commit()
-                    self.bump("errors")
+                if row["status"] == "sent":  # deleted before it finished: back to the Review tab (#125)
+                    from imagepipe.sscleanup import album_back_to_review
+
+                    album_back_to_review(self.p, row, f"ScanSplitter project {pid} was deleted before it finished "
+                                                      "- send it again, or choose")
+                    self.bump("back-to-review")
                 return
             raise
         scan = live.get(sid)
@@ -468,6 +472,9 @@ def run_fetch(cfg) -> dict:
         p.run_id = p.m.start_run("album-fetch", None)
         stats = fetch_waiting(p, quiet_if_none=False)
         p.m.finish_run(p.run_id, "finished", stats)
-        return stats
     finally:
         p.close()
+    from imagepipe.sscleanup import after_fetch
+
+    after_fetch(cfg)  # finished ImagePipe projects deleted from ScanSplitter (#125)
+    return stats

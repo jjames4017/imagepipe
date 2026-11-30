@@ -59,6 +59,12 @@ JOBS = {
     "process-reviews": "Review: process batch",
     "process-conflicts": "Conflicts: process batch",
     "album-fetch": "Fetch split photos (album pages)",
+    "recheck-reviews-dry": "Review tab: re-check cards made under older rules (dry run)",
+    "recheck-reviews": "Review tab: re-check cards made under older rules",
+    "recheck-conflicts-dry": "Conflicts tab: re-check cards made under older rules (dry run)",
+    "recheck-conflicts": "Conflicts tab: re-check cards made under older rules",
+    "ss-cleanup-dry": "ScanSplitter: delete finished ImagePipe projects (dry run)",
+    "ss-cleanup": "ScanSplitter: delete finished ImagePipe projects",
     "phase2-find": "Phase 2: find photos and make batches",
     "phase2-run": "Phase 2: run batches (stages 1, 2, 4)",
     "phase2-ready-check": "Phase 2: ready check",
@@ -146,6 +152,10 @@ def build_argv(job: str, opts: dict) -> list[str]:
         return argv
     if job == "album-fetch":
         return ["phase3", "fetch-albums"]
+    if job in ("recheck-reviews-dry", "recheck-reviews", "recheck-conflicts-dry", "recheck-conflicts"):
+        return ["phase3", "recheck", "--scope", job.split("-")[1]] + (["--dry-run"] if job.endswith("-dry") else [])
+    if job in ("ss-cleanup-dry", "ss-cleanup"):
+        return ["scansplitter-cleanup"] + (["--dry-run"] if job.endswith("-dry") else [])
     if job in ("phase2-tidy-names-dry", "phase2-tidy-names"):
         return ["phase2", "tidy-excluded-names"] + (["--dry-run"] if job.endswith("-dry") else [])
     if job in ("phase2-recheck-dry", "phase2-recheck"):
@@ -488,9 +498,13 @@ class App:
             if db is None:
                 return {"rows": [], "total": 0, "pending": {}}
             with db:
-                return cf.listing(db, q.get("status") or "pending", q.get("field") or "",
-                                  min(int(q.get("limit") or 25), 200), int(q.get("offset") or 0),
-                                  q.get("batch") or "", q.get("undecided") in ("1", "true"))
+                from imagepipe.phase3.recheck import outdated_count
+
+                res = cf.listing(db, q.get("status") or "pending", q.get("field") or "",
+                                 min(int(q.get("limit") or 25), 200), int(q.get("offset") or 0),
+                                 q.get("batch") or "", q.get("undecided") in ("1", "true"))
+                res["outdated"] = outdated_count(db, "conflicts")
+                return res
         except sqlite3.OperationalError:
             return {"rows": [], "total": 0, "pending": {}}
 
@@ -520,6 +534,36 @@ class App:
         finally:
             tools.close()
             m.close()
+
+    def pdf_thumb(self, card_id: int, size: int = 360) -> bytes | None:
+        """The first page of a PDF waiting on the Review tab (#125), as a small JPEG."""
+        import io
+        import json as _json
+
+        from PIL import Image
+
+        db = self._manifest_ro()
+        if db is None:
+            return None
+        with db:
+            try:
+                r = db.execute("SELECT detail FROM reviews WHERE id=? AND kind='pdf'", (card_id,)).fetchone()
+            except sqlite3.Error:
+                return None
+        path = (_json.loads(r[0] or "{}").get("path") if r else None) or ""
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            res = subprocess.run(["pdftoppm", "-f", "1", "-l", "1", "-jpeg", "-scale-to", str(size), path],
+                                 capture_output=True, timeout=120)
+            if not res.stdout:
+                return None
+            with Image.open(io.BytesIO(res.stdout)) as im:
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, "JPEG", quality=80)
+                return buf.getvalue()
+        except (OSError, subprocess.SubprocessError, Exception):  # noqa: BLE001
+            return None
 
     def thumb(self, file_id: int, size: int = 360) -> bytes | None:
         """A small JPEG of a manifest file (Conflicts and Review tabs; size 1080 for the enlarged view)."""
@@ -773,7 +817,9 @@ def make_handler(app: App):
                     self._json(status(app.cfg(), q.get("scope") or "", q.get("batch") or "", q.get("field") or "",
                                       int(q.get("page_size") or 25)))
                 elif url.path == "/api/thumb":
-                    body = app.thumb(int(q.get("file_id") or 0), {"1080": 1080, "2048": 2048}.get(q.get("size") or "", 360))
+                    size = {"1080": 1080, "2048": 2048}.get(q.get("size") or "", 360)
+                    body = app.pdf_thumb(int(q.get("card") or 0), size) if q.get("card") else \
+                        app.thumb(int(q.get("file_id") or 0), size)
                     if body is None:
                         return self._json({"error": "no picture"}, HTTPStatus.NOT_FOUND)
                     self.send_response(HTTPStatus.OK)

@@ -449,6 +449,24 @@ def cmd_phase3_process(cfg, args) -> int:
     return 0 if res["status"] == "finished" else 130
 
 
+def cmd_phase3_recheck(cfg, args) -> int:
+    from imagepipe.phase3.recheck import run_recheck
+
+    if cfg.triage is not None:
+        _triage_cfg(cfg)
+    res = run_recheck(cfg, args.scope, args.dry_run)
+    return 0 if res["status"] == "finished" else 130
+
+
+def cmd_ss_cleanup(cfg, args) -> int:
+    from imagepipe.sscleanup import run_cleanup
+
+    if cfg.triage is not None:
+        _triage_cfg(cfg)
+    res = run_cleanup(cfg, args.dry_run)
+    return 0 if res["status"] == "finished" else 130
+
+
 def cmd_phase3_fetch_albums(cfg, args) -> int:
     from imagepipe.phase3.albums import run_fetch
 
@@ -686,8 +704,17 @@ def build_parser() -> argparse.ArgumentParser:
     p3p.set_defaults(func=cmd_phase3_process)
     p3f = p3sub.add_parser("fetch-albums", help="export album pages approved in ScanSplitter into sorted/images")
     p3f.set_defaults(func=cmd_phase3_fetch_albums)
+    p3r = p3sub.add_parser("recheck", help="re-check waiting Review/Conflicts cards made under older rules (#124)")
+    p3r.add_argument("--scope", choices=("reviews", "conflicts"), default="reviews")
+    p3r.add_argument("--dry-run", action="store_true", help="change nothing; list what would happen")
+    p3r.set_defaults(func=cmd_phase3_recheck)
     p3s = p3sub.add_parser("status", help="batches done, reviews waiting")
     p3s.set_defaults(func=cmd_phase3_status)
+
+    ssc = sub.add_parser("scansplitter-cleanup", help="delete finished ImagePipe projects from ScanSplitter; pages "
+                         "of projects deleted before they finished go back to the Review tab (#125)")
+    ssc.add_argument("--dry-run", action="store_true", help="change nothing; list what would happen")
+    ssc.set_defaults(func=cmd_ss_cleanup)
 
     lay = sub.add_parser("layered", help="layered TIFFs and Photoshop files: review list, working copies")
     lsub = lay.add_subparsers(dest="layered_command", required=True)

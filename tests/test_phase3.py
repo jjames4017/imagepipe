@@ -1003,3 +1003,169 @@ def test_move_to_any_endpoint_and_ignore(tmp_path, monkeypatch):
         assert [e.key for e in endpoints.move_list(cfg)] == ["sorted/code"]
     finally:
         fake.close()
+
+
+@needs_exiftool
+def test_keep_all_and_move_to_on_duplicate_cards(tmp_path, monkeypatch):
+    """#123: Keep all on a group and Keep both on a pair record the photos as different; a Move to place on pair
+    and group cards sends the moved photos there (still merged into the kept one)."""
+    from imagepipe.phase3 import decisions
+
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    try:
+        img = stack / "sorted" / "images" / "g"
+        for n in range(10):
+            save(picture(60 + n), img / f"p{n}.jpg", date=f"2015:06:14 1{n % 10}:00:00")
+        run_phase2(cfg)
+        m = Manifest(cfg.manifest, cfg.tz)
+        f = [r[0] for r in m.db.execute("SELECT id FROM files WHERE status='processed' ORDER BY rel_path")]
+        g1 = [_add_review(m, "duplicate", f[0], f[1]), _add_review(m, "crop", f[1], f[2])]     # group: keep all
+        both = _add_review(m, "duplicate", f[3], f[4])                                         # pair: keep both
+        junk = _add_review(m, "duplicate", f[5], f[6])                                         # pair: f5 to junk
+        g2 = [_add_review(m, "duplicate", f[7], f[8]), _add_review(m, "duplicate", f[8], f[9])]  # group to junk
+        m.close()
+        with pytest.raises(ValueError, match="isn't a place"):
+            decisions.save(cfg, "reviews", [{"id": junk, "choice": "accept", "move_to": "sorted/images"}])
+        with pytest.raises(ValueError, match="isn't a place"):
+            decisions.save(cfg, "reviews", [{"id": junk, "choice": "accept", "move_to": "excluded/02-pixel-dup"}])
+        decisions.save(cfg, "reviews", [{"group": g1, "keep": [f[0], f[1], f[2]]},
+                                        {"id": both, "choice": "reject"},
+                                        {"id": junk, "choice": "accept", "move_to": "excluded/18-junk"},
+                                        {"group": g2, "keep": [f[9]], "move_to": "excluded/18-junk"}])
+        items = {i["id"]: i for i in list_reviews(cfg, "pending")["items"]}
+        assert items[junk]["move_to"] == "excluded/18-junk" and items[g2[0]]["move_to"] == "excluded/18-junk"
+        res = decisions.process(cfg, "reviews", "2015-06")
+        assert (res["done"], res["failed"]) == (6, 0)
+        m = Manifest(cfg.manifest, cfg.tz)
+        st = {r[0]: (r[1], r[2]) for r in m.db.execute("SELECT id, status, excluded_reason FROM files")}
+        pairs = {(r[0], r[1]) for r in m.db.execute("SELECT a_id, b_id FROM not_same")}
+        notes = {r[0]: r[1] for r in m.db.execute("SELECT id, note FROM reviews")}
+        merged = m.db.execute("SELECT COUNT(*) FROM merges").fetchone()[0]
+        m.close()
+        for i in (0, 1, 2, 3, 4, 6, 9):
+            assert st[f[i]][0] in ("processed", "pending-conflict")
+        for i in (5, 7, 8):
+            assert st[f[i]][0] == "excluded" and st[f[i]][1].startswith("18-junk")
+        assert len(list((stack / "sorted" / "excluded" / "18-junk").glob("*.jpg"))) == 3
+        assert not (stack / "sorted" / "excluded" / "08-size-dup").exists() or \
+            not list((stack / "sorted" / "excluded" / "08-size-dup").glob("*.jpg"))
+        expect = {tuple(sorted(x)) for x in ((f[0], f[1]), (f[0], f[2]), (f[1], f[2]), (f[3], f[4]))}
+        assert expect <= pairs and len(pairs) == 4
+        assert "kept all 3" in notes[g1[0]]
+        assert merged >= 0
+    finally:
+        fake.close()
+
+
+@needs_exiftool
+def test_recheck_cards_made_under_older_rules(tmp_path, monkeypatch):
+    """#124: cards record their rules version; waiting cards without a choice made under older rules are counted,
+    and Re-check (dry run first) closes the ones today's rules wouldn't make."""
+    from imagepipe.phase3 import decisions
+    from imagepipe.phase3.recheck import outdated_count, run_recheck
+
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    try:
+        img = stack / "sorted" / "images" / "r"
+        for n in range(4):
+            save(picture(80 + n), img / f"p{n}.jpg", date=f"2015:06:14 1{n}:00:00")  # camera photos
+        run_phase2(cfg)
+        m = Manifest(cfg.manifest, cfg.tz)
+        f = [r[0] for r in m.db.execute("SELECT id FROM files WHERE status='processed' ORDER BY rel_path")]
+        old = _add_review(m, "classify", f[0], proposal="06-screenshot")      # made before rules were recorded
+        chosen = _add_review(m, "classify", f[1], proposal="06-screenshot")
+        dup = _add_review(m, "duplicate", f[2], f[3])
+        m.close()
+        decisions.save(cfg, "reviews", [{"id": chosen, "choice": "reject"}])
+        assert list_reviews(cfg, "pending")["outdated"] == 1                  # only the classify card without a choice
+        dry = run_recheck(cfg, "reviews", dry_run=True)
+        assert dry["results"] == {"closed": 1}
+        m = Manifest(cfg.manifest, cfg.tz)
+        assert m.db.execute("SELECT status FROM reviews WHERE id=?", (old,)).fetchone()[0] == "pending"
+        m.close()
+        real = run_recheck(cfg, "reviews")
+        assert real["results"] == {"closed": 1}
+        m = Manifest(cfg.manifest, cfg.tz)
+        st = {r[0]: (r[1], r[2]) for r in m.db.execute("SELECT id, status, note FROM reviews")}
+        assert outdated_count(m.db, "reviews") == 0
+        m.close()
+        assert st[old][0] == "closed" and "rules v2" in st[old][1]
+        assert st[chosen][0] == "pending" and st[dup][0] == "pending"      # chosen / not affected: untouched
+        assert run_recheck(cfg, "conflicts")["checked"] == 0
+        # cards made now carry today's version
+        from imagepipe.phase3.recheck import review_rules
+
+        assert review_rules("classify") == 2 and review_rules("album") == 1
+    finally:
+        fake.close()
+
+
+@needs_exiftool
+def test_scansplitter_project_deleted_early_then_cleanup(tmp_path, monkeypatch, fake_scansplitter):
+    """#125: an album page whose ScanSplitter project was deleted before it was fetched comes back to the Review
+    tab and can be sent again; finished projects are deleted after the wait (dry run first)."""
+    from imagepipe.phase3 import albums, decisions
+    from imagepipe.sscleanup import run_cleanup
+    from imagepipe.tools import ScanSplitterTool
+
+    url, ss = fake_scansplitter
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    cfg.tools.scansplitter = ScanSplitterTool(url=url, approval="review", delete_after_days=0)
+    try:
+        img = stack / "sorted" / "images" / "albums"
+        save(album_page(9), img / "page1.jpg", model="Perfection V600")
+        run_phase2(cfg)
+        run_phase3(cfg)
+        it = list_reviews(cfg, "pending")["items"][0]
+        decisions.save(cfg, "reviews", [{"id": it["id"], "choice": "scansplitter"}])
+        assert decisions.process(cfg, "reviews")["done"] == 1
+        ss.projects.clear()                                                   # you deleted it in ScanSplitter
+        assert albums.run_fetch(cfg).get("back-to-review") == 1
+        back = list_reviews(cfg, "pending")["items"]
+        assert len(back) == 1 and back[0]["kind"] == "album" and "deleted before it finished" in back[0]["note"]
+        m = Manifest(cfg.manifest, cfg.tz)
+        assert m.db.execute("SELECT status FROM files WHERE id=?", (it["file"]["id"],)).fetchone()[0] != "splitting"
+        m.close()
+        decisions.save(cfg, "reviews", [{"id": back[0]["id"], "choice": "scansplitter"}])   # send it again
+        assert decisions.process(cfg, "reviews")["done"] == 1
+        assert len(ss.projects) == 1
+        pid = next(iter(ss.projects))
+        assert run_cleanup(cfg)["stats"] == {"kept": 1}                       # not approved yet
+        ss.projects[pid]["scans"][0]["status"] = "approved"
+        albums.run_fetch(cfg)                                                 # fetched - and cleaned up after it
+        assert pid not in ss.projects
+        m = Manifest(cfg.manifest, cfg.tz)
+        how = m.db.execute("SELECT how FROM ss_projects WHERE project=?", (pid,)).fetchone()[0]
+        m.close()
+        assert how == "deleted"
+    finally:
+        fake.close()
+
+
+@needs_exiftool
+def test_cleanup_waits_and_dry_run_changes_nothing(tmp_path, monkeypatch, fake_scansplitter):
+    from imagepipe.phase3 import albums, decisions
+    from imagepipe.sscleanup import run_cleanup
+    from imagepipe.tools import ScanSplitterTool
+
+    url, ss = fake_scansplitter
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    cfg.tools.scansplitter = ScanSplitterTool(url=url, delete_finished=False)
+    try:
+        save(album_page(10), stack / "sorted" / "images" / "albums" / "p.jpg", model="Perfection V600")
+        run_phase2(cfg)
+        run_phase3(cfg)
+        it = list_reviews(cfg, "pending")["items"][0]
+        decisions.save(cfg, "reviews", [{"id": it["id"], "choice": "scansplitter"}])
+        decisions.process(cfg, "reviews")                                     # approved automatically and fetched
+        pid = next(iter(ss.projects))
+        res = run_cleanup(cfg)
+        assert res["stats"] == {"kept": 1}                                    # 30-day wait
+        cfg.tools.scansplitter.delete_after_days = 0
+        assert run_cleanup(cfg, dry_run=True)["stats"] == {"would-be-deleted": 1} and pid in ss.projects
+        assert run_cleanup(cfg)["stats"] == {"kept": 1}                       # the setting is off
+        cfg.tools.scansplitter.delete_finished = True
+        assert run_cleanup(cfg)["stats"] == {"deleted": 1} and pid not in ss.projects
+        assert albums.run_fetch(cfg) == {}                                    # gone: nothing followed any more
+    finally:
+        fake.close()

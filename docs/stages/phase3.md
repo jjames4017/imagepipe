@@ -169,7 +169,8 @@ to the top of the page (#120).
 - **Duplicates and crops (0.9.7, #107)** show **Image 1** and **Image 2**; the one
   ImagePipe recommends keeping is marked *recommended*, with the reason. Buttons:
   **Keep image 1**, **Keep image 2** (the other one's metadata is merged into the
-  kept one and it moves to `08-size-dup`), **Keep both** (not a duplicate). Once
+  kept one and it moves to `08-size-dup`), **Keep both** (not a duplicate - since
+  0.9.10 the two are recorded as different photos and never matched again). Once
   chosen, the kept picture is outlined and tagged **KEEP**, the other dimmed and
   tagged **MOVES to 08-size-dup**.
 - **Groups (#108)** - duplicate and crop cards that share photos and link **three
@@ -178,6 +179,20 @@ to the top of the page (#120).
   is always kept. Processing merges every moved picture into the recommended kept
   one (or the first kept one) and moves it to `08-size-dup`. One choice per group,
   so chains of copies can't clash. Pairs stay ordinary cards.
+- **Keep all and Moves to (0.9.10, #123).** A group card has **Keep all**: every
+  picture stays, nothing is merged, and they are recorded as different photos, never
+  matched as duplicates again (a burst of 28 shots is one click). Pair and group cards
+  have a **Moves to** list, one per card: the picture(s) the card moves go there
+  instead of `08-size-dup` (for example `18-junk` or documents). Their metadata is
+  still merged into the kept picture first. The list is the Move to list from
+  **Settings → Endpoints** without the pictures' own category.
+- **PDF cards (0.9.10, #125)** - *PDF - send to ScanSplitter again?* - are photo PDFs
+  whose ScanSplitter project was deleted before every page was fetched (batch
+  `pdfs`). **ScanSplitter** checks the PDF again and sends it into a new project
+  (pages already fetched keep their photos and aren't sent again); **Document** keeps
+  it in `sorted/documents` as a document; **Ignore** leaves it where it is;
+  **Corrupt** moves it to `sorted/quarantine/corrupt`. An album page whose project
+  went early comes back as an ordinary *Album page?* card with the same note.
 - **Corrupt (#106)** on every card: the whole file moves to
   `sorted/excluded/10-corrupt` (on a duplicate or crop card: image 1).
 - **Every card without a choice on the page at once (#105)**: the bar's list gives
@@ -214,6 +229,18 @@ meanwhile) is **closed** with the reason, shown on the card under *decided* and 
 the report. A card that fails for another reason keeps its choice and stays waiting.
 The Conflicts tab works the same way.
 
+**Cards made under older rules (0.9.10, #124).** Every card records the rules
+version that made it (cards from before 0.9.10 count as version 1). When an update
+changes a rule that affects cards, the Review or Conflicts tab shows *N waiting
+card(s) without a choice were made under older rules* with **Re-check (dry run)** and
+**Re-check** (`imagepipe phase3 recheck --scope reviews|conflicts [--dry-run]`). It
+looks again at each such card with today's rules: a card today's rules wouldn't make
+is closed with a note (the photo stays where it is), a changed proposal is updated,
+the rest stay. Cards you have chosen for are never touched; it never runs by itself
+(some re-checks ask Ollama). Report: `reports/recheck/`. First use: *Not a photo?*
+cards from before 0.9.8 on photos with camera EXIF, which today are only made when
+Ollama agrees (#114).
+
 ## Split photos from album pages
 
 **Fetch split photos** (Run tab → Phase 3, `imagepipe phase3 fetch-albums`, and at
@@ -232,6 +259,9 @@ the start of every phase 2 run) exports every album page approved in ScanSplitte
 - A page approved with no photos (or deleted in ScanSplitter) stays a photo and
   isn't asked about again. With **Approval: project**, nothing from a project is
   exported until every page in it is approved.
+- A page whose ScanSplitter project was deleted before it was fetched goes back to
+  the Review tab as an *Album page?* card with a note, to send again into a new
+  project (0.9.10, #125).
 - A page approved again in ScanSplitter (within 30 days of its export) is exported
   again; the earlier photos move to `sorted/excluded/album-reprocessed` - unless
   phase 2 has already taken them, which the note says.
@@ -244,6 +274,8 @@ the start of every phase 2 run) exports every album page approved in ScanSplitte
 | `imagepipe phase3 run [--count N \| --all \| --batch NAME]` | Decide and apply the automatic decisions | **Yes** |
 | `imagepipe phase3 process --scope reviews\|conflicts [--batch NAME] [--field date\|gps\|write]` | Do the saved choices (refused while any card has none) | **Yes** |
 | `imagepipe phase3 fetch-albums` | Export album pages approved in ScanSplitter | **Yes** |
+| `imagepipe phase3 recheck --scope reviews\|conflicts [--dry-run]` | Re-check waiting cards made under older rules (#124) | Closes / updates cards |
+| `imagepipe scansplitter-cleanup [--dry-run]` | Delete finished ImagePipe projects from ScanSplitter (#125) | Deletes ScanSplitter projects only |
 | `imagepipe phase2 tidy-excluded-names [--dry-run]` | Rename excluded `<ID>_<ID>.<ext>` files to `<ID>.<ext>` (#110) | **Yes** |
 | `imagepipe phase3 status` | Batches done, reviews waiting | No |
 

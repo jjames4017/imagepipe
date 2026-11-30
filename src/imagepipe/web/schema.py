@@ -127,7 +127,15 @@ TOOLS = [
                  "choices": ["auto", "review", "project"],
                  "help": "auto: pages ScanSplitter raised no CHECK flag for are approved and exported straight away; "
                          "review: every page waits for you to approve it in ScanSplitter; project: every page waits "
-                         "for you, and nothing from a project is exported until every page in it is approved"}]},
+                         "for you, and nothing from a project is exported until every page in it is approved"},
+                {"key": "delete_finished", "type": "bool", "label": "Delete finished ImagePipe projects", "default": True,
+                 "help": "Deletes a project ImagePipe made (album pages, Check PDFs) once every page in it is approved, "
+                         "every page has been fetched back into ImagePipe, no page is in error, and the wait below has "
+                         "passed since the last fetch. Checked after Fetch split photos and Check PDFs, or with "
+                         "Run tab > ScanSplitter clean-up. Only the ScanSplitter project goes; photos and records stay"},
+                {"key": "delete_after_days", "type": "int", "label": "Wait after the last fetch (days)", "default": 30,
+                 "help": "How long a finished project is kept after its last page was fetched, so pages approved "
+                         "again in ScanSplitter and PDF Reprocess still work"}]},
     {"key": "photoprism", "type": "group", "label": "PhotoPrism", "test": True,
      "help": "Test calls /api/v1/status and, with a username and password, checks the login (signing out again)",
      "fields": [{"key": "url", "type": "str", "label": "Address", "placeholder": "http://<host>:2342"},
