@@ -11,7 +11,7 @@
     :root { --bg:#14171d; --card:#1c2028; --ink:#e4e7ee; --muted:#9aa3b5; --line:#2e3440; --accent:#7d9cf0;
             --warn:#f08a5d; --ok:#5fc48c; }
   }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; } [hidden] { display:none !important; }
   body { margin:0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
   header { display:flex; align-items:center; gap:24px; padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line);
            position:sticky; top:0; z-index:5; flex-wrap:wrap; }
@@ -62,6 +62,21 @@
   .conf .thumbs img { max-width:180px; max-height:180px; border:1px solid var(--line); border-radius:6px; display:block; }
   .conf table td { vertical-align:middle; } .conf tr.recrow td { background:rgba(47,91,211,.08); }
   a { color:var(--accent); }
+  button.chosen { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .conf.decided { border-color:var(--ok); } .conf.unsaved { border-color:var(--accent); border-style:dashed; }
+  .hi { display:inline-flex; align-items:center; justify-content:center; width:18px; height:18px; border-radius:50%;
+        border:1px solid var(--line); color:var(--muted); font-size:11px; cursor:help; margin:0 8px 0 -4px; user-select:none; }
+  .hi:hover { border-color:var(--accent); color:var(--accent); }
+  .conf .thumbs img.zoomable { cursor:zoom-in; }
+  #zoom { position:fixed; inset:0; background:rgba(0,0,0,.72); display:none; align-items:center; justify-content:center;
+          gap:16px; z-index:50; cursor:zoom-out; flex-wrap:wrap; padding:20px; }
+  #zoom.on { display:flex; }
+  #zoom figure { margin:0; color:#eee; font-size:12px; text-align:center; }
+  #zoom img { max-width:min(540px, 90vw); max-height:80vh; border-radius:6px; background:#222; display:block; }
+  #zoom.pair img { max-width:min(540px, 45vw); }
+  .batchbar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--line);
+              border-radius:8px; margin:8px 0; background:var(--bg); }
+  .pagelinks a { margin-right:6px; cursor:pointer; }
 </style>
 </head>
 <body>
@@ -169,6 +184,7 @@
           <span class="muted">(a number, or <b>all</b>)</span></div>
         <div class="row"><button class="b" data-job="phase3-dry">Phase 3 (dry run)</button>
           <button class="b danger" data-job="phase3-run">Phase 3 - moves files</button></div>
+        <div class="row"><button class="b danger" data-job="album-fetch">Fetch split photos</button><span class="hi" title="Album pages sent to ScanSplitter from the Review tab: every page approved there is exported. Its photos go to sorted/images/album-pages/ with the page's keywords, albums, caption, date, location and scanner (and named faces where it is certain which photo they are in), and the page moves to sorted/excluded/album-page-split. A page approved with no photos stays a photo. Phase 2 also does this at the start of every run.">?</span></div>
         <h2 style="margin-top:16px">Notifications</h2>
         <div class="row"><button class="b" data-job="notify-test">Send test notification</button></div>
       </div>
@@ -261,16 +277,25 @@
     <div class="card">
       <h2>Conflicts</h2>
       <p class="sub">Dates and locations that disagree between copies of a photo, or between a photo and its Google
-        Takeout file. Nothing is written for that field until you pick a value; the photo waits as pending meanwhile.
-        A location recommendation is only ever a suggestion. <b>Write failed</b>: photos whose ID couldn't be written
-        into the file - pick what to do with each (or with all similar ones: same file type, same cause).</p>
+        Takeout file, and photos whose ID couldn't be written into the file. Clicking an option only <b>chooses</b> it;
+        Previous, Next and the page list save the page's choices. Nothing is written or moved until you press
+        <b>Process batch</b>, which checks every conflict in the batch has a choice first. The photo waits as pending
+        meanwhile. A location recommendation is only ever a suggestion.</p>
       <div class="row">
         <select id="cf-field"><option value="">everything</option><option value="date">dates</option><option value="gps">locations</option><option value="write">write failed</option></select>
         <select id="cf-status"><option value="pending">waiting</option><option value="resolved">resolved</option></select>
-        <span class="muted" id="cf-count"></span><span class="msg" id="cf-msg"></span>
+        <select id="cf-batch"><option value="">all batches</option></select>
+        <label class="inline"><input type="checkbox" id="cf-undecided"> undecided only</label>
+        <span class="muted" id="cf-count"></span>
       </div>
+      <div class="batchbar" id="cf-bar"><span id="cf-progress"></span>
+        <button class="b" id="cf-next-undecided">Go to next undecided</button>
+        <button class="b danger" id="cf-process">Process batch</button><span class="hi" title="Saves this page, then checks every conflict in the chosen batch (or every batch) has a choice. If any hasn't, it lists the pages to look at and does nothing. Otherwise it runs as a job: the chosen dates and locations are written into the photos, and write failures are acted on. One that can't be done keeps its choice and stays waiting.">?</span></div>
+      <div class="msg" id="cf-msg"></div>
       <div id="cf-list"></div>
-      <div class="pager"><button class="b" id="cf-prev">Previous</button><button class="b" id="cf-next">Next</button></div>
+      <div class="pager"><button class="b" id="cf-prev">Previous</button>
+        <span class="muted">Page</span><select id="cf-page"></select><span class="muted" id="cf-pages"></span>
+        <button class="b" id="cf-next">Next</button></div>
     </div>
   </section>
 
@@ -278,20 +303,30 @@
     <div class="card">
       <h2>Review (phase 3)</h2>
       <p class="sub">Phase 3's calls that need you: screenshots, memes, documents and uncertain images it isn't sure
-        about (or that carry your work), possible duplicates between the review and automatic thresholds, crops, and
-        small photos with your work, and album pages (several photos on one scan). <b>Accept</b> does what is
-        proposed; <b>Reject</b> keeps the photo where it is (and, for duplicates, keeps both). For duplicates and crops,
-        <b>Keep the other one instead</b> keeps the copy shown as "would move" and moves the other. A dry run's list is
-        shown read-only, each marked automatic or review - the buttons appear after a real run.</p>
+        about (or that carry your work), possible duplicates and crops, small photos with your work, and album pages
+        (several photos on one scan). Clicking a button only <b>chooses</b> it - hover over each <b>?</b> to see what it
+        will do. Previous, Next and the page list save the page's choices, so you can stop and come back. Nothing moves
+        until you press <b>Process batch</b>, which checks every card in the batch has a choice first. Click a picture to
+        see it bigger. A dry run's list is shown read-only, each marked automatic or review.</p>
       <div class="row">
         <select id="rv-which"><option value="pending">waiting for you</option><option value="dry">last dry run (preview)</option>
           <option value="done">decided</option></select>
-        <span class="muted" id="rv-count"></span><span class="msg" id="rv-msg"></span>
+        <select id="rv-batch"><option value="">all batches</option></select>
+        <label class="inline"><input type="checkbox" id="rv-undecided"> undecided only</label>
+        <span class="muted" id="rv-count"></span>
       </div>
+      <div class="batchbar" id="rv-bar"><span id="rv-progress"></span>
+        <button class="b" id="rv-next-undecided">Go to next undecided</button>
+        <button class="b danger" id="rv-process">Process batch</button><span class="hi" title="Saves this page, then checks every card in the chosen batch (or every batch) has a choice and that no two choices clash (one photo moved by two cards, or moved by one and kept by another). If anything is missing it lists the pages to look at and does nothing. Otherwise it runs as a job: photos are moved as chosen, duplicates merged into the kept copy, and album pages for ScanSplitter are sent last, one ScanSplitter project per batch. A card that can't be done keeps its choice and stays waiting.">?</span></div>
+      <div class="msg" id="rv-msg"></div>
       <div id="rv-list"></div>
-      <div class="pager"><button class="b" id="rv-prev">Previous</button><button class="b" id="rv-next">Next</button></div>
+      <div class="pager"><button class="b" id="rv-prev">Previous</button>
+        <span class="muted">Page</span><select id="rv-page"></select><span class="muted" id="rv-pages"></span>
+        <button class="b" id="rv-next">Next</button></div>
     </div>
   </section>
+
+  <div id="zoom" title="Click or press Esc to close"></div>
 
   <!-- REPORTS -->
   <section class="tab" id="tab-reports">
@@ -342,7 +377,8 @@ async function api(path, body) {
 function showMsg(el, text, good) { el.textContent = text; el.className = "msg on " + (good ? "good" : "err"); }
 
 // ---------- tabs
-$$("#nav button").forEach(b => b.onclick = () => {
+$$("#nav button").forEach(b => b.onclick = async () => {
+  await saveChoices("reviews"); await saveChoices("conflicts");
   $$("#nav button").forEach(x => x.classList.toggle("on", x === b));
   $$("section.tab").forEach(s => s.classList.toggle("on", s.id === "tab-" + b.dataset.tab));
   ({status: loadStatus, plan: () => loadPlan(0), actions: () => loadActions(0), conflicts: () => loadConflicts(0), review: () => loadReviews(0),
@@ -559,71 +595,206 @@ $("#pdf-projects-load").onclick = async () => {
   } catch (e) { sel.innerHTML = `<option value="">${esc(e.message)}</option>`; }
 };
 
+// ---------- saved choices (Review and Conflicts tabs, 0.9.6)
+const DIRTY = {reviews: {}, conflicts: {}};   // card id -> {choice, similar}; saved on Previous/Next/page/Process
+const dirtyCount = scope => Object.keys(DIRTY[scope]).length;
+async function saveChoices(scope) {
+  const items = Object.entries(DIRTY[scope]).map(([id, v]) => ({id: Number(id), choice: v.choice, similar: !!v.similar}));
+  if (!items.length) return true;
+  try { await api("/api/decisions/save", {scope, items}); DIRTY[scope] = {}; return true; }
+  catch (e) { showMsg($(scope === "reviews" ? "#rv-msg" : "#cf-msg"), "Choices not saved: " + e.message, false); return false; }
+}
+window.addEventListener("beforeunload", e => {
+  if (dirtyCount("reviews") || dirtyCount("conflicts")) { e.preventDefault(); e.returnValue = ""; } });
+const HELP = t => `<span class="hi" title="${esc(t)}">?</span>`;
+document.addEventListener("click", e => { const h = e.target.closest(".hi"); if (h) alert(h.title); });
+function showHtml(el, html, good) { el.innerHTML = html; el.className = "msg on " + (good ? "good" : "err"); }
+function fillPager(prefix, total, off, size) {
+  const pages = Math.max(1, Math.ceil(total / size)), cur = Math.floor(off / size) + 1, sel = $(`#${prefix}-page`);
+  sel.innerHTML = Array.from({length: pages}, (_, i) => `<option value="${i + 1}"${i + 1 === cur ? " selected" : ""}>${i + 1}</option>`).join("");
+  $(`#${prefix}-pages`).textContent = `of ${pages.toLocaleString()}`;
+  $(`#${prefix}-prev`).disabled = off === 0; $(`#${prefix}-next`).disabled = off + size >= total;
+}
+function fillBatches(sel, batches) {
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">all batches</option>` + batches.map(b =>
+    `<option value="${esc(b.name)}">${esc(b.name || "(no batch)")} - ${b.decided}/${b.total} decided</option>`).join("");
+  if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+}
+const STAT = {reviews: null, conflicts: null};
+async function loadBar(scope, prefix, field) {
+  const st = await api("/api/decisions/status?" + new URLSearchParams({scope, batch: $(`#${prefix}-batch`).value,
+    field: field || "", page_size: 25}));
+  STAT[scope] = st;
+  fillBatches($(`#${prefix}-batch`), st.batches);
+  const unsaved = dirtyCount(scope);
+  $(`#${prefix}-progress`).innerHTML = `<b>${st.decided.toLocaleString()} of ${st.total.toLocaleString()} decided</b>` +
+    ` ${$(`#${prefix}-batch`).value ? "in batch " + esc($(`#${prefix}-batch`).value) : "in every batch"}` +
+    (unsaved ? ` <span class="muted">(+${unsaved} chosen on this page, saved when you leave it)</span>` : "") +
+    (st.clashes && st.clashes.length ? ` <span class="warn">- ${st.clashes.length} clash(es)</span>` : "");
+  $(`#${prefix}-next-undecided`).disabled = !st.undecided;
+}
+function pageLinks(prefix, pages) {
+  return `<span class="pagelinks">` + pages.slice(0, 60).map(n => `<a data-goto="${prefix}" data-page="${n}">${n}</a>`).join("") +
+    (pages.length > 60 ? "..." : "") + `</span>`;
+}
+document.addEventListener("click", e => {
+  const a = e.target.closest("[data-goto]"); if (!a) return;
+  const prefix = a.dataset.goto, page = Number(a.dataset.page);
+  $(`#${prefix}-undecided`).checked = false;
+  (prefix === "rv" ? goReviews : goConflicts)((page - 1) * 25);
+});
+async function processBatch(scope, prefix, kind, field) {
+  if (!await saveChoices(scope)) return;
+  await (scope === "reviews" ? loadReviews(rvOff) : loadConflicts(cfOff));
+  await loadBar(scope, prefix, field);
+  const st = STAT[scope], batch = $(`#${prefix}-batch`).value, what = batch ? `batch ${batch}` : "every batch";
+  if (!st.total) return showMsg($(`#${prefix}-msg`), `Nothing waiting for ${what}.`, true);
+  if (st.undecided) return showHtml($(`#${prefix}-msg`), `${st.undecided.toLocaleString()} of ${st.total.toLocaleString()} ` +
+    `card(s) in ${esc(what)} have no choice yet - nothing was done. Pages to look at: ` + pageLinks(prefix, st.undecided_pages), false);
+  if (st.clashes.length) return showHtml($(`#${prefix}-msg`), "These choices clash - change one of each, then process again: " +
+    st.clashes.map(c => `${esc(c.pipeline_id || c.file_id)} (${esc(c.why)}: cards ${c.cards.join(", ")})`).join("; "), false);
+  if (!confirm(`Process ${st.total.toLocaleString()} choice(s) for ${what}?\n\n` + (scope === "reviews" ?
+      "Photos MOVE as chosen, duplicates are merged into the kept copy, and album pages chosen for ScanSplitter are sent there." :
+      "Chosen dates and locations are WRITTEN into the photos, and write failures are acted on (files may MOVE)."))) return;
+  try { await api("/api/job/start", {kind, options: {batch, field: field || ""}}); lineCount = 0; $("#log").textContent = "";
+    showMsg($(`#${prefix}-msg`), "Started - follow it on the Run tab. Come back here when it has finished.", true); poll(); }
+  catch (e) { showMsg($(`#${prefix}-msg`), e.message, false); }
+}
+function chooseButtons(scope, id, current) {
+  $$(`[data-${scope === "reviews" ? "rv" : "pick"}="${id}"]`).forEach(b => b.classList.toggle("chosen", b.dataset.act === current || b.dataset.key === current));
+}
+function markCard(el, saved, chosen) {
+  const card = el.closest(".conf"); if (!card) return;
+  card.classList.toggle("unsaved", chosen !== saved); card.classList.toggle("decided", !!chosen && chosen === saved);
+}
+
+// ---------- picture zoom (about 3 times the card size)
+document.addEventListener("click", e => {
+  const img = e.target.closest("img.zoomable"); if (!img) return;
+  const imgs = $$("img.zoomable", img.closest(".thumbs")), z = $("#zoom");
+  z.classList.toggle("pair", imgs.length > 1);
+  z.innerHTML = imgs.map(i => `<figure><img src="/api/thumb?file_id=${i.dataset.file}&size=1080" alt="">${esc(i.dataset.label || "")}</figure>`).join("");
+  z.classList.add("on");
+});
+$("#zoom").onclick = () => $("#zoom").classList.remove("on");
+document.addEventListener("keydown", e => { if (e.key === "Escape") $("#zoom").classList.remove("on"); });
+const thumbImg = (id, label) => `<img class="zoomable" loading="lazy" src="/api/thumb?file_id=${id}" data-file="${id}" data-label="${esc(label)}" alt=""
+  onerror="this.replaceWith(Object.assign(document.createElement('div'),{textContent:'(no preview)'}))">`;
+
 // ---------- conflicts
 let cfOff = 0; const CF_PAGE = 25;
 const valText = c => c.note !== undefined ? c.note : c.date ? c.date + (c.offset || "") : (c.lat !== undefined ? `${Number(c.lat).toFixed(6)}, ${Number(c.lon).toFixed(6)}` : "");
 const CF_TITLE = {date: "Date / time", gps: "Location", write: "Write failed"};
 const mapLink = c => c.lat !== undefined ? ` <a target="_blank" rel="noopener" href="https://www.openstreetmap.org/?mlat=${c.lat}&mlon=${c.lon}#map=15/${c.lat}/${c.lon}">map</a>` : "";
+const CF_SAVED = {};
+// with "undecided only", cards given a choice drop out of the list: moving on starts that much earlier
+const shift = (scope, box, off, cur) => $(box).checked && off > cur ?
+  off - Object.values(DIRTY[scope]).filter(v => v.choice).length : off;
+async function goConflicts(off) { off = shift("conflicts", "#cf-undecided", off, cfOff); if (await saveChoices("conflicts")) loadConflicts(off); }
 async function loadConflicts(off) {
   cfOff = Math.max(0, off);
-  const q = new URLSearchParams({field: $("#cf-field").value, status: $("#cf-status").value, offset: cfOff, limit: CF_PAGE});
+  const pendingView = $("#cf-status").value === "pending";
+  const q = new URLSearchParams({field: $("#cf-field").value, status: $("#cf-status").value, offset: cfOff, limit: CF_PAGE,
+    batch: $("#cf-batch").value, undecided: pendingView && $("#cf-undecided").checked ? 1 : ""});
   const r = await api("/api/conflicts?" + q);
+  if (cfOff && cfOff >= r.total) return loadConflicts(Math.max(0, Math.floor((r.total - 1) / CF_PAGE) * CF_PAGE));
   const p = r.pending || {};
   $("#cf-count").textContent = `${r.total.toLocaleString()} shown - waiting: ${(p.date || 0).toLocaleString()} dates, ${(p.gps || 0).toLocaleString()} locations, ${(p.write || 0).toLocaleString()} write failed`;
+  $("#cf-bar").hidden = !pendingView;
   $("#cf-list").innerHTML = r.rows.map(c => {
+    CF_SAVED[c.id] = c.choice;
+    const chosen = (DIRTY.conflicts[c.id] || {}).choice ?? c.choice;
     const ids = [...new Set([c.file_id, ...c.candidates.map(x => x.file_id).filter(Boolean)])];
-    const thumbs = ids.map(id => `<figure><img loading="lazy" src="/api/thumb?file_id=${id}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{textContent:'(no preview)'}))">
+    const thumbs = ids.map(id => `<figure>${thumbImg(id, id === c.file_id ? "kept copy" : "other copy")}
       ${id === c.file_id ? "kept copy" : "other copy"}</figure>`).join("");
     const rec = c.recommended;
     const pending = c.status === "pending";
     const write = c.field === "write";
-    const btn = key => pending ? `<button class="b" data-pick="${c.id}" data-key="${esc(key)}">${write ? "Do this" : "Use this"}</button>` : "";
-    const rows = c.candidates.map(x => `<tr><td>${esc(x.source)}</td><td>${write ? esc(valText(x)) : `<code>${esc(valText(x))}</code>`}${mapLink(x)}</td><td>${btn(x.key)}</td></tr>`).join("") +
+    const help = x => write ? `${x.source}: ${x.note || ""} - done when the batch is processed.` :
+      `Writes ${valText(x)} into the kept photo (${c.field === "date" ? "its date taken" : "its location"}) when the batch is processed.`;
+    const btn = (key, x) => pending ? `<button class="b${chosen === key ? " chosen" : ""}" data-pick="${c.id}" data-key="${esc(key)}">${write ? "Do this" : "Use this"}</button>${HELP(help(x))}` : "";
+    const rows = c.candidates.map(x => `<tr><td>${esc(x.source)}</td><td>${write ? esc(valText(x)) : `<code>${esc(valText(x))}</code>`}${mapLink(x)}</td><td>${btn(x.key, x)}</td></tr>`).join("") +
       (write ? `<tr class="recrow"><td><b>Why</b></td><td colspan="2">${esc((rec || {}).why || "")}<div class="muted"><code>${esc((rec || {}).message || "")}</code></div></td></tr>` :
       rec ? `<tr class="recrow"><td><b>Recommended</b><div class="muted">${esc(rec.why || "")}</div></td>
         <td><code>${esc(valText(rec))}</code>${mapLink(rec)}${rec.confidence !== undefined ? ` <span class="pill">${rec.confidence}% confidence</span>` : ""}</td>
-        <td>${btn("recommended")}</td></tr>` : `<tr><td colspan="3" class="muted">No recommendation${c.field === "gps" ? " (no photos from the same camera within an hour have a location)" : ""}.</td></tr>`);
-    return `<div class="conf"><div class="row" style="justify-content:space-between">
+        <td>${btn("recommended", rec)}</td></tr>` : `<tr><td colspan="3" class="muted">No recommendation${c.field === "gps" ? " (no photos from the same camera within an hour have a location)" : ""}.</td></tr>`);
+    const cls = !pending ? "" : chosen !== c.choice ? " unsaved" : chosen ? " decided" : "";
+    return `<div class="conf${cls}"><div class="row" style="justify-content:space-between">
         <b>${CF_TITLE[c.field] || c.field} - ${esc(c.pipeline_id || "")}</b>
-        <span class="muted">batch ${esc(c.batch || "")}</span></div>
+        <span class="muted">card ${c.id} - batch ${esc(c.batch || "")}</span></div>
       <div class="path muted">${esc(c.current_path || "")}</div>
       <div class="thumbs">${thumbs}</div>
       <table><thead><tr><th>${write ? "Option" : "Source"}</th><th>${write ? "What it does" : "Value"}</th><th></th></tr></thead><tbody>${rows}</tbody></table>
-      ${pending ? (c.similar ? `<label class="inline" style="margin-top:6px"><input type="checkbox" data-similar="${c.id}">
-        apply this choice to all ${c.similar.toLocaleString()} similar conflict(s) too</label>`
+      ${pending ? (c.similar ? `<label class="inline" style="margin-top:6px"><input type="checkbox" data-similar="${c.id}"${(DIRTY.conflicts[c.id] || {}).similar ? " checked" : ""}>
+        give all ${c.similar.toLocaleString()} similar conflict(s) the same choice</label>${HELP("When this page is saved, every similar waiting conflict (same kind, same cause) gets the choice made here, where that option exists for it. You can still change any of them before processing.")}`
         : `<div class="muted" style="margin-top:6px">No similar conflicts.</div>`)
         : `<div class="ok" style="margin-top:6px">Resolved ${esc(c.resolved_at || "")}: <code>${esc(valText(c.chosen || {}))}</code></div>`}
     </div>`;
-  }).join("") || `<p class="muted">No conflicts ${$("#cf-status").value === "pending" ? "waiting" : "resolved yet"}.</p>`;
-  $$("[data-pick]").forEach(b => b.onclick = async () => {
-    const id = Number(b.dataset.pick), similar = $(`[data-similar="${id}"]`)?.checked;
-    if (similar && !confirm("Do this for this photo and every similar one?")) return;
-    $$("[data-pick]").forEach(x => x.disabled = true);
-    try {
-      const res = await api("/api/conflicts/resolve", {id, choice: b.dataset.key, apply_similar: !!similar});
-      showMsg($("#cf-msg"), `Done for ${res.resolved} photo(s)` + (res.skipped ? `, ${res.skipped} skipped (option not available for them)` : "") +
-        (res.failed.length ? ` - ${res.failed.length} failed: ${res.failed.map(f => f.why).join("; ")}` : ""), !res.failed.length);
-    } catch (e) { showMsg($("#cf-msg"), e.message, false); }
-    loadMeta(); loadConflicts(cfOff);
+  }).join("") || `<p class="muted">No conflicts ${pendingView ? "waiting" + ($("#cf-undecided").checked ? " without a choice" : "") : "resolved yet"}.</p>`;
+  $$("[data-pick]").forEach(b => b.onclick = () => {
+    const id = Number(b.dataset.pick), cur = (DIRTY.conflicts[id] || {}).choice ?? CF_SAVED[id];
+    const choice = cur === b.dataset.key ? "" : b.dataset.key, similar = $(`[data-similar="${id}"]`)?.checked;
+    DIRTY.conflicts[id] = {choice, similar};
+    if (choice === (CF_SAVED[id] || "") && !similar) delete DIRTY.conflicts[id];
+    chooseButtons("conflicts", id, choice); markCard(b, CF_SAVED[id] || "", choice);
+    loadBar("conflicts", "cf", $("#cf-field").value);
   });
-  $("#cf-prev").disabled = cfOff === 0; $("#cf-next").disabled = cfOff + CF_PAGE >= r.total;
+  $$("[data-similar]").forEach(x => x.onchange = () => {
+    const id = Number(x.dataset.similar), choice = (DIRTY.conflicts[id] || {}).choice ?? CF_SAVED[id];
+    if (choice) DIRTY.conflicts[id] = {choice, similar: x.checked};
+  });
+  fillPager("cf", r.total, cfOff, CF_PAGE);
+  if (pendingView) loadBar("conflicts", "cf", $("#cf-field").value);
 }
-$("#cf-field").onchange = () => loadConflicts(0); $("#cf-status").onchange = () => loadConflicts(0);
-$("#cf-prev").onclick = () => loadConflicts(cfOff - CF_PAGE); $("#cf-next").onclick = () => loadConflicts(cfOff + CF_PAGE);
+$("#cf-field").onchange = () => goConflicts(0); $("#cf-status").onchange = () => goConflicts(0);
+$("#cf-batch").onchange = () => goConflicts(0); $("#cf-undecided").onchange = () => goConflicts(0);
+$("#cf-prev").onclick = () => goConflicts(cfOff - CF_PAGE); $("#cf-next").onclick = () => goConflicts(cfOff + CF_PAGE);
+$("#cf-page").onchange = () => goConflicts((Number($("#cf-page").value) - 1) * CF_PAGE);
+$("#cf-next-undecided").onclick = async () => {
+  if (!await saveChoices("conflicts")) return;
+  await loadBar("conflicts", "cf", $("#cf-field").value);
+  if ($("#cf-undecided").checked) return loadConflicts(0);
+  const cur = Math.floor(cfOff / CF_PAGE) + 1, pages = STAT.conflicts.undecided_pages;
+  const next = pages.find(n => n > cur) || pages[0]; if (next) loadConflicts((next - 1) * CF_PAGE);
+};
+$("#cf-process").onclick = () => processBatch("conflicts", "cf", "process-conflicts", $("#cf-field").value);
 
 // ---------- review (phase 3)
 let rvOff = 0; const RV_PAGE = 25;
 const KIND = {classify: "Not a photo?", duplicate: "Possible duplicate", crop: "Possible crop", small: "Small, no bigger copy",
   album: "Album page?"};
+const RV_SAVED = {};
+function rvButtons(it, chosen) {
+  const dup = it.kind === "duplicate" || it.kind === "crop";
+  const b = (act, label, help) => `<button class="b${chosen === act ? " chosen" : ""}" data-rv="${it.id}" data-act="${act}">${label}</button>${HELP(help)}`;
+  const where = it.proposal === "documents" ? "sorted/documents (for Paperless)" : it.proposal === "quarantine/uncertain" ?
+    "sorted/quarantine/uncertain" : "sorted/excluded/" + it.proposal;
+  if (it.kind === "album") return b("scansplitter", "ScanSplitter", "Sends the page to ScanSplitter when the batch is processed (one project per batch, with your ScanSplitter settings). Pages it is sure about are approved straight away; the rest wait for you there. Once approved, Fetch split photos (Run tab, and the start of every phase 2 run) puts each photo into sorted/images/album-pages/ with the page's keywords, albums, caption, date, location and scanner, and moves the page to sorted/excluded/album-page-split.") +
+    b("document", "Document", "Moves the page to sorted/documents (for Paperless) when the batch is processed.") +
+    b("ignore", "Ignore", "Keeps it as one photo: it carries on to the library and is never asked about as an album page again.");
+  if (dup) return b("accept", `Accept: move to ${esc(it.proposal)}`, `Merges this copy's metadata (dates, places, keywords, faces) into the kept copy, then moves this copy to ${where}.`) +
+    b("swap", "Keep the other one instead", `Keeps this copy instead: the other one's metadata is merged into it and the other moves to ${where}.`) +
+    b("reject", "Not a duplicate - keep both", "Both copies stay and carry on to the library.");
+  if (it.kind === "small") return b("accept", `Accept: move to ${esc(it.proposal)}`, `Moves it to ${where}. It is checked again against later batches; a bigger copy found later moves it to 08-size-dup.`) +
+    b("reject", "Reject - keep it", "Keeps the small photo; it carries on to the library.");
+  return b("accept", `Accept: move to ${esc(it.proposal)}`, `Moves this picture to ${where} when the batch is processed.`) +
+    b("reject", "Reject - keep it", "Keeps it as a photo where it is; it carries on to the library.");
+}
+async function goReviews(off) { off = shift("reviews", "#rv-undecided", off, rvOff); if (await saveChoices("reviews")) loadReviews(off); }
 async function loadReviews(off) {
   rvOff = Math.max(0, off);
-  const which = $("#rv-which").value;
-  const r = await api("/api/reviews?" + new URLSearchParams({which, offset: rvOff, limit: RV_PAGE}));
+  const which = $("#rv-which").value, pendingView = which === "pending";
+  const r = await api("/api/reviews?" + new URLSearchParams({which, offset: rvOff, limit: RV_PAGE, batch: $("#rv-batch").value,
+    undecided: pendingView && $("#rv-undecided").checked ? 1 : ""}));
+  if (rvOff && rvOff >= r.total) return loadReviews(Math.max(0, Math.floor((r.total - 1) / RV_PAGE) * RV_PAGE));
   $("#rv-count").textContent = `${r.total.toLocaleString()} item(s)`;
-  const fig = (f, label) => f ? `<figure><img loading="lazy" src="/api/thumb?file_id=${f.id}" alt=""
-      onerror="this.replaceWith(Object.assign(document.createElement('div'),{textContent:'(no preview)'}))">
+  $("#rv-bar").hidden = !pendingView;
+  const fig = (f, label) => f ? `<figure>${thumbImg(f.id, label)}
       ${esc(label)}<div class="muted">${esc(f.pipeline_id || "")} ${f.width || "?"}x${f.height || "?"}</div></figure>` : "";
   $("#rv-list").innerHTML = r.items.map(it => {
+    RV_SAVED[it.id] = it.choice;
+    const chosen = (DIRTY.reviews[it.id] || {}).choice ?? it.choice;
     const d = it.detail || {};
     const facts = it.kind === "classify" ? `${esc(d.class)} - ${d.confidence}% sure<div class="muted">${esc(d.how || "")}</div>`
       : it.kind === "small" ? `long edge ${d.long_edge}px${d.human_work ? " - has your work" : ""}`
@@ -635,30 +806,36 @@ async function loadReviews(off) {
         (d.why_keep ? `<div class="muted">Kept copy chosen because it ${d.why_keep === "shows more of the scene" ? "shows more of the scene" : "is " + esc(d.why_keep)}` +
           `${d.fewer_pixels ? " - note: it has fewer pixels than the other" : ""}</div>` : "");
     const tag = it.dry ? `<span class="pill">${it.auto ? "would be automatic" : "would go to review"}</span>` :
-      it.status !== "pending" ? `<span class="pill">${esc(it.status)}</span>` : "";
-    const dup = it.kind === "duplicate" || it.kind === "crop";
-    const btns = it.status !== "pending" ? "" : it.kind === "album"
-      ? `<button class="b primary" data-rv="${it.id}" data-act="accept">Yes - album page, flag it for splitting</button>
-         <button class="b" data-rv="${it.id}" data-act="reject">Not an album page - keep it as a photo</button>`
-      : `<button class="b primary" data-rv="${it.id}" data-act="accept">Accept: move to ${esc(it.proposal)}</button>` +
-        (dup ? `<button class="b" data-rv="${it.id}" data-act="swap">Keep the other one instead</button>` : "") +
-        `<button class="b" data-rv="${it.id}" data-act="reject">${dup ? "Not a duplicate - keep both" : "Reject - keep it"}</button>`;
-    return `<div class="conf"><div class="row" style="justify-content:space-between"><b>${esc(KIND[it.kind] || it.kind)} - ${esc(it.proposal)}</b>
-      ${tag} <span class="muted">batch ${esc(it.batch || "")}</span></div>
+      it.status !== "pending" ? `<span class="pill">${esc(it.status)}${it.decided_at ? " " + esc(it.decided_at) : ""}</span>` : "";
+    const pending = it.status === "pending";
+    const cls = !pending ? "" : chosen !== it.choice ? " unsaved" : chosen ? " decided" : "";
+    return `<div class="conf${cls}"><div class="row" style="justify-content:space-between"><b>${esc(KIND[it.kind] || it.kind)} - ${esc(it.proposal)}</b>
+      ${tag} <span class="muted">card ${it.id} - batch ${esc(it.batch || "")}</span></div>
       <div class="thumbs">${fig(it.file, it.other ? "would move" : "this photo")}${fig(it.other, "would be kept")}</div>
-      <div>${facts}</div><div class="row" style="margin-top:6px">${btns}</div></div>`;
-  }).join("") || `<p class="muted">Nothing here.</p>`;
-  $$("[data-rv]").forEach(b => b.onclick = async () => {
-    $$("[data-rv]").forEach(x => x.disabled = true);
-    try { const res = await api("/api/reviews/decide", {id: Number(b.dataset.rv), action: b.dataset.act});
-      showMsg($("#rv-msg"), res.message, true); }
-    catch (e) { showMsg($("#rv-msg"), e.message, false); }
-    loadReviews(rvOff);
+      <div>${facts}</div><div class="row" style="margin-top:6px">${pending ? rvButtons(it, chosen) : ""}</div></div>`;
+  }).join("") || `<p class="muted">Nothing here${pendingView && $("#rv-undecided").checked ? " without a choice" : ""}.</p>`;
+  $$("[data-rv]").forEach(b => b.onclick = () => {
+    const id = Number(b.dataset.rv), cur = (DIRTY.reviews[id] || {}).choice ?? RV_SAVED[id];
+    const choice = cur === b.dataset.act ? "" : b.dataset.act;
+    if (choice === (RV_SAVED[id] || "")) delete DIRTY.reviews[id]; else DIRTY.reviews[id] = {choice};
+    chooseButtons("reviews", id, choice); markCard(b, RV_SAVED[id] || "", choice);
+    loadBar("reviews", "rv");
   });
-  $("#rv-prev").disabled = rvOff === 0; $("#rv-next").disabled = rvOff + RV_PAGE >= r.total;
+  fillPager("rv", r.total, rvOff, RV_PAGE);
+  if (pendingView) loadBar("reviews", "rv");
 }
-$("#rv-which").onchange = () => loadReviews(0);
-$("#rv-prev").onclick = () => loadReviews(rvOff - RV_PAGE); $("#rv-next").onclick = () => loadReviews(rvOff + RV_PAGE);
+$("#rv-which").onchange = () => goReviews(0); $("#rv-batch").onchange = () => goReviews(0);
+$("#rv-undecided").onchange = () => goReviews(0);
+$("#rv-prev").onclick = () => goReviews(rvOff - RV_PAGE); $("#rv-next").onclick = () => goReviews(rvOff + RV_PAGE);
+$("#rv-page").onchange = () => goReviews((Number($("#rv-page").value) - 1) * RV_PAGE);
+$("#rv-next-undecided").onclick = async () => {
+  if (!await saveChoices("reviews")) return;
+  await loadBar("reviews", "rv");
+  if ($("#rv-undecided").checked) return loadReviews(0);
+  const cur = Math.floor(rvOff / RV_PAGE) + 1, pages = STAT.reviews.undecided_pages;
+  const next = pages.find(n => n > cur) || pages[0]; if (next) loadReviews((next - 1) * RV_PAGE);
+};
+$("#rv-process").onclick = () => processBatch("reviews", "rv", "process-reviews");
 
 // ---------- reports
 async function loadReports() {

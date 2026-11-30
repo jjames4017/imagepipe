@@ -169,6 +169,16 @@ class Phase2:
                               (file_id,)).fetchone()
         return r[0] if r else None
 
+    def fetch_album_photos(self) -> None:
+        """Album pages approved in ScanSplitter: their photos into sorted/images before photos are looked for."""
+        from imagepipe.phase3 import albums
+
+        try:
+            if albums.live_count(self.m.db, self.m):
+                albums.fetch_waiting(self)
+        except Exception as exc:  # noqa: BLE001 - never stops phase 2; the Fetch split photos job shows more
+            say(f"Album pages in ScanSplitter not fetched: {exc}")
+
     # -- 1. find ------------------------------------------------------------------------
     def roots(self) -> list[tuple[str, str, Path]]:
         """(category, source, folder) to look in: the PhotoPrism export first."""
@@ -980,6 +990,7 @@ class Phase2:
             if seeded:
                 say(f"Write failures put on the Conflicts tab: {seeded:,}")
             if find:  # running many batches: the folders are walked once, before the first
+                self.fetch_album_photos()
                 self.find()
             self.assign_batches()
             if not find_only:

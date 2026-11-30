@@ -430,6 +430,34 @@ def cmd_phase3_run(cfg, args) -> int:
     return 130
 
 
+def cmd_phase3_process(cfg, args) -> int:
+    from imagepipe.phase2.run import Phase2Error
+    from imagepipe.phase3.decisions import NotReady, process
+
+    if cfg.triage is not None:
+        _triage_cfg(cfg)
+    try:
+        res = process(cfg, args.scope, args.batch or "", args.field or "")
+    except (NotReady, Phase2Error) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    body = f"{res['done']:,} done, {res['failed']:,} couldn't be done"
+    title = f"ImagePipe {args.scope} processed" + (f" ({args.batch})" if args.batch else "")
+    notify.send(cfg.notify, "finished" if res["status"] == "finished" else "error", title, body,
+                "success" if not res["failed"] and res["status"] == "finished" else "warning")
+    return 0 if res["status"] == "finished" else 130
+
+
+def cmd_phase3_fetch_albums(cfg, args) -> int:
+    from imagepipe.phase3.albums import run_fetch
+
+    if cfg.triage is not None:
+        _triage_cfg(cfg)
+    stats = run_fetch(cfg)
+    print(", ".join(f"{v:,} {k}" for k, v in sorted(stats.items())) or "Nothing to fetch")
+    return 0
+
+
 def cmd_phase3_status(cfg, args) -> int:
     from imagepipe.phase3.run import status_text
 
@@ -635,6 +663,14 @@ def build_parser() -> argparse.ArgumentParser:
     many.add_argument("--count", type=int, help="this many batches (default 1)")
     many.add_argument("--all", action="store_true", help="every batch waiting")
     p3r.set_defaults(func=cmd_phase3_run)
+    p3p = p3sub.add_parser("process", help="do the choices saved on the Review or Conflicts tab, one batch at a "
+                           "time (refused while any card has no choice)")
+    p3p.add_argument("--scope", choices=("reviews", "conflicts"), required=True)
+    p3p.add_argument("--batch", help="this batch only (default: every batch)")
+    p3p.add_argument("--field", choices=("date", "gps", "write"), help="conflicts: only this kind")
+    p3p.set_defaults(func=cmd_phase3_process)
+    p3f = p3sub.add_parser("fetch-albums", help="export album pages approved in ScanSplitter into sorted/images")
+    p3f.set_defaults(func=cmd_phase3_fetch_albums)
     p3s = p3sub.add_parser("status", help="batches done, reviews waiting")
     p3s.set_defaults(func=cmd_phase3_status)
 

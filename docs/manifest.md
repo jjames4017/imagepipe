@@ -41,7 +41,8 @@ One row per file per source.
 
 Phase 2 statuses: `waiting` (found, batched), `processing` (in
 `processing/<batch>`), `processed`, `pending-conflict`, `held` (a re-entry whose
-file changed, waiting for stage 6), `excluded`, `error`.
+file changed, waiting for stage 6), `excluded`, `error`. Phase 3 adds `splitting`:
+an album page sent to ScanSplitter, waiting for its photos to be fetched.
 
 ### `batches`
 
@@ -84,3 +85,19 @@ a type guessed from the name.
 Holds `schema_version` (2 from 0.5.0). Opening a version-1 manifest adds the
 phase 2 tables and columns; nothing is changed or removed. An older ImagePipe
 refuses to open a manifest from a newer version.
+`choice`, `choice_at` (0.9.6): the option chosen on the Conflicts tab but not yet
+processed (Process batch).
+
+### `reviews` (phase 3)
+
+One row per Review tab card: kind, the photo (and the other copy for duplicates
+and crops), what is proposed, scores, batch, and status (`pending`, `dry`, then
+`accepted`, `rejected`, `swapped`, `document`, `ignored`, `splitting`, `split` or
+`no-photos`). `choice`, `choice_at`: the button chosen but not yet processed.
+
+### `album_projects`, `album_splits` (phase 3)
+
+The ScanSplitter project made for each batch's album pages, and one row per album
+page sent there: project and scan, status (`sent`, `split`, `no-photos`, `error`),
+the page's status before it was sent, when it was exported, the photo files written
+(JSON) and a note (for example why faces were left out).

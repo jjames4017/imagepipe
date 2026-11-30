@@ -17,7 +17,7 @@ There is **no login**: keep it on your LAN.
 | Status | The same as `imagepipe status`, `imagepipe triage status` and `imagepipe phase2 status` |
 | Plan review | Every file the last triage plan placed - from, to, bucket, rule, date and smartname and where each came from - filterable by bucket and rule, and searchable. Nothing here has moved yet |
 | Files | Search the files triage has placed and move them to another triage destination - see [Moving files by hand](stages/triage.md#moving-files-by-hand-files-tab) |
-| Review | Phase 3's calls that need you, and the last dry run's list (read-only, each marked automatic or review) - see [Phase 3](stages/phase3.md#dry-run-and-review) |
+| Review | Phase 3's calls that need you - choose, then **Process batch** - and the last dry run's list (read-only, each marked automatic or review) - see [Phase 3](stages/phase3.md#dry-run-and-review) |
 | Conflicts | Dates/times (time zone included) and locations that disagree, and photos whose ID couldn't be written, from phase 2 - see [Conflicts](#conflicts). The tab shows how many are waiting |
 | Actions | Everything triage has done, newest first, filterable and searchable (the same as `actions.csv`) |
 | Reports | Every report and log, to read in the page or download, and the JPEG/PNG working copies from `imagepipe layered render` (click to view the picture). **Delete** next to each removes that file; **Delete all logs** removes every log and report listed. Both ask first and are refused while a job is running. The audit trail (`actions.csv`) and the triage database are always kept, and folders left empty are removed |
@@ -111,22 +111,35 @@ the same photo. Each disagreement becomes a card in the **Conflicts** tab:
   local time and adds the time zone. For a location it is the value most photos
   from the same camera within an hour agree with, with a confidence %; it is
   never applied by itself (an image-based estimate comes with stage 8)
-- **Use this** next to each value, and **apply this choice to all similar
-  conflicts too** - similar means the same field, the same kinds of source and,
-  for dates, the same difference (for example "camera time vs Takeout time,
-  +10:00")
+- **Use this** next to each value, each with a **?** saying what it does, and
+  **give all similar conflicts the same choice** - similar means the same field,
+  the same kinds of source and, for dates, the same difference (for example
+  "camera time vs Takeout time, +10:00")
+- click a picture to see it about three times bigger (copies side by side); click
+  or press Esc to close
 
-The value is written into the photo with the same safe write as stage 2 (a copy
-is written and checked, then swapped in; RAW files get their sidecar). The photo
-waits as `pending-conflict` until every conflict for it is resolved; the run
-carries on with the other photos meanwhile.
+**Choosing and processing (0.9.6).** Clicking **Use this** / **Do this** only
+chooses it (click again to clear). Previous, Next, the Page list, the filters and
+leaving the tab save the page's choices. Filters: kind, **batch** (each with *N/M
+decided*) and **undecided only**; **Go to next undecided** jumps to the next page
+with a card still to choose. **Process batch** refuses - doing nothing - while any
+conflict in the batch (and kind, if filtered) has no choice, listing the pages to
+look at; otherwise it runs as a job: the chosen values are written into the photos
+with the same safe write as stage 2 (a copy is written and checked, then swapped
+in; RAW files get their sidecar), and write failures are acted on. The photo waits
+as `pending-conflict` until every conflict for it is resolved; the run carries on
+with the other photos meanwhile. One that can't be done keeps its choice and is
+listed in `<reports_dir>/decisions/process-conflicts-<batch>-<time>.csv`.
 
 **Write failed** cards (filter: *write failed*) are photos whose ID couldn't be
 written. Each shows why and exiftool's message, and the options **Exclude**,
 **Mark corrupt**, **Convert to PNG and continue** (BMP, TIFF, single-frame GIF),
 **Use an .xmp sidecar and continue** and **Retry**, each with **Do this**.
-"Similar" means the same file type and cause. These move files, so they wait
-while a job is running. See [Phase 2](stages/phase2.md#write-failures).
+"Similar" means the same file type and cause. See
+[Phase 2](stages/phase2.md#write-failures).
+
+The **Review** tab (phase 3) works the same way - see
+[Phase 3](stages/phase3.md#dry-run-and-review).
 
 Something not working - for example *Failed to fetch* after an update? See
 [Troubleshooting](troubleshooting.md).

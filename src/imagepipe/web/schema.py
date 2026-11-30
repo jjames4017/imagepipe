@@ -101,8 +101,9 @@ TRIAGE = [
 
 TOOLS = [
     {"key": "scansplitter", "type": "group", "label": "ScanSplitter", "test": True,
-     "help": "Splits PDF photo pages into photos (triage: Check PDFs). Test calls /api/health. Every project "
-             "ImagePipe makes gets the settings below; projects it already made get them before it exports from them",
+     "help": "Splits PDF photo pages (triage: Check PDFs) and album pages chosen for ScanSplitter on the Review tab "
+             "into photos. Test calls /api/health. Every project ImagePipe makes gets the settings below; projects it "
+             "already made get them before it exports from them",
      "fields": [{"key": "url", "type": "str", "label": "Address", "placeholder": "http://<host>:8010"},
                 {"key": "detection_mode", "type": "choice", "label": "Detection mode", "default": "scansplitterv7",
                  "choices": ["scansplitterv7", "scansplitterv5", "scansplitterv4", "scansplitterv3", "album-splitter",

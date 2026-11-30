@@ -183,13 +183,29 @@ def seed_write(m) -> int:
 
 
 # -- reading ----------------------------------------------------------------------------------
-def listing(db, status: str = "pending", field: str = "", limit: int = 50, offset: int = 0) -> dict:
+def listing_where(db, status: str = "pending", field: str = "", batch: str = "",
+                  undecided: bool = False) -> tuple[str, list]:
     where, params = ["c.status=?"], [status]
     if field:
         where.append("c.field=?")
         params.append(field)
-    w = " AND ".join(where)
-    total = db.execute(f"SELECT COUNT(*) FROM conflicts c WHERE {w}", params).fetchone()[0]
+    if batch:
+        where.append("f.batch=?")
+        params.append(batch)
+    if undecided and status == "pending" and has_choice(db):
+        where.append("c.choice IS NULL")
+    return " AND ".join(where), params
+
+
+def has_choice(db) -> bool:
+    return "choice" in {r[1] for r in db.execute("PRAGMA table_info(conflicts)")}
+
+
+def listing(db, status: str = "pending", field: str = "", limit: int = 50, offset: int = 0, batch: str = "",
+            undecided: bool = False) -> dict:
+    w, params = listing_where(db, status, field, batch, undecided)
+    total = db.execute(f"SELECT COUNT(*) FROM conflicts c JOIN files f ON f.id = c.file_id WHERE {w}",
+                       params).fetchone()[0]
     rows = db.execute(
         f"SELECT c.*, f.pipeline_id, f.current_path, f.batch, f.status AS file_status FROM conflicts c "
         f"JOIN files f ON f.id = c.file_id WHERE {w} ORDER BY c.signature, c.id LIMIT ? OFFSET ?",
@@ -202,11 +218,19 @@ def listing(db, status: str = "pending", field: str = "", limit: int = 50, offse
         d["candidates"] = json.loads(d["candidates"])
         d["recommended"] = json.loads(d["recommended"]) if d["recommended"] else None
         d["chosen"] = json.loads(d["chosen"]) if d["chosen"] else None
+        d.setdefault("choice", None)
         d["similar"] = sigs.get(d["signature"], 1) - (1 if d["status"] == "pending" else 0)
         out.append(d)
     counts = {r[0]: r[1] for r in db.execute("SELECT field, COUNT(*) FROM conflicts WHERE status='pending' "
                                              "GROUP BY field")}
     return {"rows": out, "total": total, "pending": counts}
+
+
+def choice_ok(conflict, choice: str) -> bool:
+    """Is `choice` one of this conflict's options? (date/gps: a value or 'recommended'; write: an option key)"""
+    if conflict["field"] == "write":
+        return choice in {o["key"] for o in json.loads(conflict["candidates"])}
+    return _pick(conflict, choice) is not None
 
 
 # -- resolving ----------------------------------------------------------------------------------

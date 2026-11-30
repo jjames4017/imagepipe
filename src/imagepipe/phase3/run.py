@@ -80,8 +80,30 @@ CREATE INDEX IF NOT EXISTS idx_reviews_status ON reviews (status, dry);
 CREATE INDEX IF NOT EXISTS idx_reviews_file ON reviews (file_id);
 """
 DEST = {"screenshot": "06-screenshot", "meme": "07-meme-graphic"}
+# what you can choose for each kind of review card (0.9.6: choices are saved, then processed per batch)
+CHOICES = {"classify": ("accept", "reject"), "small": ("accept", "reject"),
+           "duplicate": ("accept", "swap", "reject"), "crop": ("accept", "swap", "reject"),
+           "album": ("scansplitter", "document", "ignore")}
+DONE_STATUS = {"accept": "accepted", "swap": "swapped", "reject": "rejected", "document": "document",
+               "ignore": "ignored", "scansplitter": "splitting"}
+
+
+def p3_schema(db) -> None:
+    from imagepipe.manifest import ensure_choice_columns
+
+    db.executescript(P3_SCHEMA)
+    ensure_choice_columns(db)
 BURST_SECONDS = 5
+PAGE_HOLDS_PHOTO = 0.7  # a crop covering less than this share of the bigger image: a photo on a page scan (#103)
 CROP_CHECKS = 3  # most similar 'same scene, different hash' candidates checked for a crop, per photo
+
+
+def paper_page(r) -> bool:
+    """A scan of a whole sheet of paper: A4 or Letter proportions, 2,400 px or more on the short edge (A4 at 300 dpi
+    is 2480x3508). Used only to tell a photo lying on a page scan from a crop of a photo (#103)."""
+    w, h = r["width"] or 0, r["height"] or 0
+    lo, hi = min(w, h), max(w, h)
+    return lo >= 2400 and any(abs(hi / lo - x) <= 0.03 for x in (1.414, 1.294))
 
 
 def has_human_work(md: dict) -> bool:
@@ -96,7 +118,7 @@ class Phase3(Phase2):
         super().__init__(cfg)
         self.p3: Phase3Config = cfg.phase3 or Phase3Config()
         self.dry = dry_run
-        self.m.db.executescript(P3_SCHEMA)
+        p3_schema(self.m.db)
         have = {r[1] for r in self.m.db.execute("PRAGMA table_info(files)")}
         if "derived_from" not in have:  # a RAW working copy points at its RAW
             self.m.db.execute("ALTER TABLE files ADD COLUMN derived_from INTEGER")
@@ -541,9 +563,13 @@ class Phase3(Phase2):
                         (keep, kmd), (lose, lmd) = (lose, lmd), (keep, kmd)
                     if m.get("shows_more") is not None:
                         why = "shows more of the scene"
-                    kp, lp = (ft.page_shaped(x["width"], x["height"]) for x in (keep, lose))
-                    if m["kind"] == "crop" and kp and not lp:  # a photo isn't 'cut from' a page scan: keep the photo
-                        (keep, kmd), (lose, lmd) = (lose, lmd), (keep, kmd)
+                    # a photo that covers only a small part of the other image sits on a page scan: keep the photo,
+                    # not the mostly-empty page (#103 - by how much it covers, not by the page's shape)
+                    scene = m.get("scene")
+                    small, big = sorted((r, o), key=lambda x: (x["width"] or 0) * (x["height"] or 0))
+                    if m["kind"] == "crop" and scene is not None and scene < PAGE_HOLDS_PHOTO and paper_page(big):
+                        if keep["id"] != small["id"]:
+                            (keep, kmd), (lose, lmd) = (lose, lmd), (keep, kmd)
                         why = "the photo itself, not a page scan holding it"
                     if o["status"] == "excluded":  # a small photo waiting in 09: the bigger one wins
                         (keep, kmd), (lose, lmd) = ((r, md), (o, meta.read_meta(self.tools.r, o["current_path"])))
@@ -654,23 +680,37 @@ def run_phase3(cfg, dry_run: bool = False, batch: str | None = None, count: int 
 
 
 # -- the Review tab ---------------------------------------------------------------------------------
-def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0) -> dict:
+def review_where(which: str, batch: str = "", undecided: bool = False) -> tuple[str, list]:
+    where = ["status='pending'" if which == "pending" else "dry=1" if which == "dry" else
+             "status NOT IN ('pending', 'dry')"]
+    params: list = []
+    if batch:
+        where.append("batch=?")
+        params.append(batch)
+    if undecided and which == "pending":
+        where.append("choice IS NULL")
+    return " AND ".join(where), params
+
+
+def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0, batch: str = "",
+                 undecided: bool = False) -> dict:
     from imagepipe.manifest import Manifest
 
     m = Manifest(cfg.manifest, cfg.tz)
     try:
-        m.db.executescript(P3_SCHEMA)
-        where = "status='pending'" if which == "pending" else "dry=1" if which == "dry" else "status IN ('accepted','rejected','swapped')"
-        total = m.db.execute(f"SELECT COUNT(*) FROM reviews WHERE {where}").fetchone()[0]
+        p3_schema(m.db)
+        where, params = review_where(which, batch, undecided)
+        total = m.db.execute(f"SELECT COUNT(*) FROM reviews WHERE {where}", params).fetchone()[0]
         out = []
         for rv in m.db.execute(f"SELECT * FROM reviews WHERE {where} ORDER BY kind, id LIMIT ? OFFSET ?",
-                               (limit, offset)):
+                               (*params, limit, offset)):
             f = m.db.execute("SELECT id, pipeline_id, current_path, width, height, status FROM files WHERE id=?",
                              (rv["file_id"],)).fetchone()
             o = m.db.execute("SELECT id, pipeline_id, current_path, width, height, status FROM files WHERE id=?",
                              (rv["other_id"],)).fetchone() if rv["other_id"] else None
             out.append({"id": rv["id"], "kind": rv["kind"], "proposal": rv["proposal"], "auto": bool(rv["auto"]),
                         "dry": bool(rv["dry"]), "status": rv["status"], "batch": rv["batch"],
+                        "choice": rv["choice"], "decided_at": rv["decided_at"],
                         "detail": json.loads(rv["detail"] or "{}"),
                         "file": dict(f) if f else None, "other": dict(o) if o else None})
         return {"total": total, "items": out}
@@ -678,61 +718,83 @@ def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0)
         m.close()
 
 
-def decide(cfg, review_id: int, action: str) -> dict:
-    """action: accept (do what was proposed) | reject (keep the photo where it is / not a duplicate)."""
-    if action not in ("accept", "reject", "swap"):
-        raise ValueError("action must be accept, reject or swap")
+def review_actor(cfg) -> Phase3:
+    """A Phase3 that acts on review cards: no image model, no Ollama."""
     p = Phase3.__new__(Phase3)
     Phase2.__init__(p, cfg)
     p.p3 = cfg.phase3 or Phase3Config()
     p.dry = False
     p.batch = None
-    p.m.db.executescript(P3_SCHEMA)
+    p.album_ids = set()
+    p3_schema(p.m.db)
+    return p
+
+
+def apply_review(p: Phase3, rv, action: str) -> str:
+    """Do what was chosen for one pending review card (not 'scansplitter' - those go out per batch, see albums).
+    Raises ValueError when it can't be done; nothing is changed then."""
+    if action not in CHOICES.get(rv["kind"], ()):
+        raise ValueError(f"'{action}' isn't a choice for a {rv['kind']} card")
+    if action == "scansplitter":
+        raise ValueError("album pages for ScanSplitter are sent with the batch")
+    if rv["status"] != "pending":
+        raise ValueError("That review isn't waiting any more")
+    f = p.row(rv["file_id"])
+    if f is None or f["status"] == "excluded":
+        raise ValueError("The photo has already been moved")
+    msg = "kept where it is"
+    if action == "accept":
+        if rv["kind"] == "classify":
+            d, reason = p.dest_dir(rv["proposal"])
+            p.exclude(f, reason, "accepted on the Review tab", dest_dir=d)
+            msg = f"moved to {rv['proposal']}"
+        elif rv["kind"] in ("duplicate", "crop"):
+            keep = p.row(rv["other_id"])
+            if keep is None or keep["status"] == "excluded":
+                raise ValueError("The copy that would be kept has been moved meanwhile")
+            det = json.loads(rv["detail"] or "{}")
+            p.apply_duplicate(keep, meta.read_meta(p.tools.r, keep["current_path"]), f,
+                              meta.read_meta(p.tools.r, f["current_path"]), float(det.get("sim") or 0))
+            msg = f"merged into {keep['pipeline_id']} and moved to 08-size-dup"
+        elif rv["kind"] == "small":
+            p.exclude(f, "09-small-no-match", "accepted on the Review tab")
+            msg = "moved to 09-small-no-match"
+    elif action == "swap":  # duplicates/crops: keep the other copy instead (#94)
+        lose = p.row(rv["other_id"])
+        if lose is None or lose["status"] == "excluded":
+            raise ValueError("The other copy has been moved meanwhile")
+        det = json.loads(rv["detail"] or "{}")
+        p.apply_duplicate(f, meta.read_meta(p.tools.r, f["current_path"]), lose,
+                          meta.read_meta(p.tools.r, lose["current_path"]), float(det.get("sim") or 0))
+        msg = f"kept {f['pipeline_id']}; {lose['pipeline_id']} merged into it and moved to 08-size-dup"
+    elif action == "document":  # an album page that is really a document
+        p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='album-page'", (f["id"],))
+        d, reason = p.dest_dir("documents")
+        p.exclude(f, reason, "album page marked as a document on the Review tab", dest_dir=d)
+        msg = "moved to sorted/documents"
+    elif action == "ignore":  # not an album page: stays a photo, never asked again
+        p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='album-page'", (f["id"],))
+        p.flag(f["id"], "not-album-page", "ignored on the Review tab")
+        msg = "kept as a photo - not asked about again"
+    close_review(p, rv, action)
+    return msg
+
+
+def close_review(p, rv, action: str) -> None:
+    p.m.db.execute("UPDATE reviews SET status=?, decided_at=? WHERE id=?",
+                   (DONE_STATUS[action], p.m.now(), rv["id"]))
+    if not p.m.db.execute("SELECT 1 FROM reviews WHERE file_id=? AND status='pending'", (rv["file_id"],)).fetchone():
+        p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='review'", (rv["file_id"],))
+
+
+def decide(cfg, review_id: int, action: str) -> dict:
+    """Do one card's choice straight away (the Review tab saves choices and processes them per batch instead)."""
+    p = review_actor(cfg)
     try:
         rv = p.m.db.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
-        if rv is None or rv["status"] != "pending":
-            raise ValueError("That review isn't waiting any more")
-        f = p.row(rv["file_id"])
-        if f is None or f["status"] == "excluded":
-            raise ValueError("The photo has already been moved")
-        msg = "kept where it is"
-        if action == "accept":
-            if rv["kind"] == "classify":
-                d, reason = p.dest_dir(rv["proposal"])
-                p.exclude(f, reason, "accepted on the Review tab", dest_dir=d)
-                msg = f"moved to {rv['proposal']}"
-            elif rv["kind"] in ("duplicate", "crop"):
-                keep = p.row(rv["other_id"])
-                if keep is None or keep["status"] == "excluded":
-                    raise ValueError("The copy that would be kept has been moved meanwhile")
-                det = json.loads(rv["detail"] or "{}")
-                p.apply_duplicate(keep, meta.read_meta(p.tools.r, keep["current_path"]), f,
-                                  meta.read_meta(p.tools.r, f["current_path"]), float(det.get("sim") or 0))
-                msg = f"merged into {keep['pipeline_id']} and moved to 08-size-dup"
-            elif rv["kind"] == "small":
-                p.exclude(f, "09-small-no-match", "accepted on the Review tab")
-                msg = "moved to 09-small-no-match"
-            elif rv["kind"] == "album":
-                p.flag(f["id"], "album-page", "confirmed on the Review tab - to split")
-                msg = "kept as an album page, flagged for splitting"
-        elif action == "swap":  # duplicates/crops: keep the other copy instead (#94)
-            if rv["kind"] not in ("duplicate", "crop"):
-                raise ValueError("Only duplicates and crops can swap which copy is kept")
-            lose = p.row(rv["other_id"])
-            if lose is None or lose["status"] == "excluded":
-                raise ValueError("The other copy has been moved meanwhile")
-            det = json.loads(rv["detail"] or "{}")
-            p.apply_duplicate(f, meta.read_meta(p.tools.r, f["current_path"]), lose,
-                              meta.read_meta(p.tools.r, lose["current_path"]), float(det.get("sim") or 0))
-            msg = f"kept {f['pipeline_id']}; {lose['pipeline_id']} merged into it and moved to 08-size-dup"
-        elif rv["kind"] == "album":
-            p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='album-page'", (f["id"],))
-            p.flag(f["id"], "not-album-page", "rejected on the Review tab")
-            msg = "not an album page - kept as a photo"
-        p.m.db.execute("UPDATE reviews SET status=?, decided_at=? WHERE id=?",
-                       ({"accept": "accepted", "swap": "swapped"}.get(action, "rejected"), p.m.now(), review_id))
-        if not p.m.db.execute("SELECT 1 FROM reviews WHERE file_id=? AND status='pending'", (f["id"],)).fetchone():
-            p.m.db.execute("DELETE FROM flags WHERE file_id=? AND flag='review'", (f["id"],))
+        if rv is None:
+            raise ValueError("No such review")
+        msg = apply_review(p, rv, action)
         p.m.db.commit()
         return {"ok": True, "message": msg}
     finally:
@@ -744,7 +806,7 @@ def status_text(cfg) -> str:
 
     m = Manifest(cfg.manifest, cfg.tz)
     try:
-        m.db.executescript(P3_SCHEMA)
+        p3_schema(m.db)
         done = m.db.execute("SELECT COUNT(*) FROM p3_batches WHERE status='done'").fetchone()[0]
         ready = m.db.execute("SELECT COUNT(*) FROM batches WHERE status='processed'").fetchone()[0]
         pend = m.db.execute("SELECT kind, COUNT(*) FROM reviews WHERE status='pending' GROUP BY kind").fetchall()

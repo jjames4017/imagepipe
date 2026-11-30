@@ -64,15 +64,27 @@ The better copy is chosen as in stage 4: pixel count, format, metadata, file siz
 on a tie the one with faces wins. For a **crop**, the copy that shows **more of the
 scene** (the one the other is cut from) is kept, even if it has fewer pixels; the
 review card says why and notes when the kept copy has fewer pixels (#94). A
-page-shaped scan is never kept over an ordinary photo in a crop pair - the photo is. Shots of one burst (same camera, within 5 s) are
+photo lying on a **page scan** (#103) is kept over the page: when the crop covers
+less than 70 % of the bigger image **and** the bigger image is a sheet of paper
+(A4 or Letter proportions, 2,400 px or more on the short edge - A4 at 300 dpi is
+2480 x 3508), the photo is kept and the page moves. A camera photo and a crop of
+it keep the usual rule (the one showing more of the scene). Shots of one burst (same camera, within 5 s) are
 never duplicates of each other. Within a batch the biggest photos are checked
 first, so a smaller copy finds its original.
 
 **Album pages** (#93) - a scan holding two or more photos - aren't compared with
 other photos as duplicates or crops, and nothing is compared with them. Each goes
-to review as **Album page?**: **Yes** keeps it and flags it `album-page` (for
-splitting, e.g. with ScanSplitter, later); **Not an album page** keeps it as an
-ordinary photo and it isn't asked again.
+to review as **Album page?** with three choices (0.9.6):
+
+- **ScanSplitter** - sent to ScanSplitter when the batch is processed, into one
+  project per batch (*ImagePipe album pages &lt;batch&gt;*) with the ScanSplitter
+  settings from Settings → External tools. With **Approval: auto**, a page where
+  ScanSplitter found photos and raised no check is approved straight away; the rest
+  wait for you in ScanSplitter. The page waits meanwhile (status `splitting`). See
+  [Split photos](#split-photos-from-album-pages).
+- **Document** - moves to `sorted/documents` (for Paperless).
+- **Ignore** - stays one photo, carries on to the library, and is never asked
+  about as an album page again (flag `not-album-page`).
 
 Which photos are looked at, and who decides (0.9.5, from a test on 2,500 of your
 photos on 30 Nov):
@@ -122,7 +134,48 @@ repeat that work.
 proposed and **Reject** keeps the photo where it is (for a duplicate or crop: keeps
 both). Duplicates and crops also have **Keep the other one instead**: the copy shown
 as "would move" is kept, and the other one's metadata is merged into it before it
-moves to `08-size-dup`. Deciding is refused while a job is running.
+moves to `08-size-dup`. Every button has a **?** saying what it will do.
+
+**Choices are saved, then processed per batch (0.9.6).** Clicking a button only
+*chooses* it (click it again to clear it); the card's border turns dashed until the
+choice is saved and green once it is. **Previous**, **Next**, the **Page** list,
+changing the filters and leaving the tab all save the page's choices, so you can
+stop part way and come back; the browser warns if you close it with choices not
+saved. The bar above the cards shows *N of M decided* for the chosen batch (or
+every batch), with **Go to next undecided**; **undecided only** shows just the cards
+without a choice.
+
+**Process batch** saves the page, then refuses - and does nothing - while any card
+in the batch has no choice (it lists the pages to look at, each a link) or while
+two choices clash: a photo moved by two cards, or moved by one and kept as the
+better copy by another. Otherwise it runs as a job (progress and log on the Run
+tab; report `<reports_dir>/decisions/process-reviews-<batch>-<time>.csv`): photos
+move as chosen, duplicates are merged into the kept copy, then album pages for
+ScanSplitter are sent last. A card that can't be done (e.g. its photo was moved
+meanwhile) keeps its choice, stays waiting, and is listed in the report. The
+Conflicts tab works the same way.
+
+## Split photos from album pages
+
+**Fetch split photos** (Run tab → Phase 3, `imagepipe phase3 fetch-albums`, and at
+the start of every phase 2 run) exports every album page approved in ScanSplitter:
+
+- Its photos go to `sorted/images/album-pages/<page ID>/album-<page ID>-<n>.jpg`,
+  where the next phase 2 run picks them up as new photos (each gets its own ID).
+- Each photo carries the page's keywords, albums, caption, title, rating, date,
+  location and scanner make/model; the page's ID in `XMP-dc:Source` and the page's
+  original name in `XMP-xmpMM:PreservedFileName`. The page's own ID is never copied.
+- Named faces whose centre is inside a photo are moved into it. When it isn't
+  certain which box a photo came from or how it was turned (a box rotated, a photo
+  not the shape of its box, the page marked as rotated), the faces are left out and
+  the manifest's note says so.
+- The page then moves to `sorted/excluded/album-page-split`.
+- A page approved with no photos (or deleted in ScanSplitter) stays a photo and
+  isn't asked about again. With **Approval: project**, nothing from a project is
+  exported until every page in it is approved.
+- A page approved again in ScanSplitter (within 30 days of its export) is exported
+  again; the earlier photos move to `sorted/excluded/album-reprocessed` - unless
+  phase 2 has already taken them, which the note says.
 
 ## Commands
 
@@ -130,6 +183,8 @@ moves to `08-size-dup`. Deciding is refused while a job is running.
 |---|---|---|
 | `imagepipe phase3 run --dry-run [--count N \| --all \| --batch NAME]` | Decide and report | No |
 | `imagepipe phase3 run [--count N \| --all \| --batch NAME]` | Decide and apply the automatic decisions | **Yes** |
+| `imagepipe phase3 process --scope reviews\|conflicts [--batch NAME] [--field date\|gps\|write]` | Do the saved choices (refused while any card has none) | **Yes** |
+| `imagepipe phase3 fetch-albums` | Export album pages approved in ScanSplitter | **Yes** |
 | `imagepipe phase3 status` | Batches done, reviews waiting | No |
 
 Run tab: **Phase 3** - *Phase 3 (dry run)* and *Phase 3 - moves files* (asks first),
