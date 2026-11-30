@@ -963,3 +963,43 @@ def decisions_listing(cfg):
         return cf.listing(m.db, "pending", limit=50)["rows"]
     finally:
         m.close()
+
+
+@needs_exiftool
+def test_move_to_any_endpoint_and_ignore(tmp_path, monkeypatch):
+    """#119: a "Not a photo?" card can be moved to any endpoint in the Move to list; Ignore keeps it."""
+    from imagepipe import endpoints
+    from imagepipe.phase3 import decisions
+
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    try:
+        keys = [e.key for e in endpoints.move_list(cfg)]
+        assert "sorted/documents" in keys and "excluded/18-junk" in keys and "quarantine/uncertain" in keys
+        assert "excluded/08-size-dup" not in keys and "sorted/fonts" not in keys and "quarantine/unsupported" not in keys
+        img = stack / "sorted" / "images" / "m"
+        for n in range(3):
+            save(picture(110 + n, mark=(255, 0, 0)), img / f"s{n}.jpg", model="")
+            exif_set(img / f"s{n}.jpg", "-XMP-dc:Subject=Work")                 # your work: review, not automatic
+        run_phase2(cfg)
+        run_phase3(cfg)
+        cards = list_reviews(cfg, "pending")
+        assert [i["proposal_key"] for i in cards["items"]] == ["excluded/06-screenshot"] * 3
+        assert any(e["key"] == "sorted/documents" for e in cards["move_list"])
+        a, b, c = cards["items"]
+        with pytest.raises(ValueError):
+            decisions.save(cfg, "reviews", [{"id": a["id"], "choice": "move:excluded/08-size-dup"}])
+        decisions.save(cfg, "reviews", [{"id": a["id"], "choice": "move:sorted/documents"},
+                                        {"id": b["id"], "choice": "move:excluded/18-junk"},
+                                        {"id": c["id"], "choice": "reject"}])
+        assert decisions.process(cfg, "reviews")["done"] == 3
+        assert len(list((stack / "sorted" / "documents").rglob("*.jpg"))) == 1
+        assert len(list((stack / "sorted" / "excluded" / "18-junk").glob("*.jpg"))) == 1
+        m = Manifest(cfg.manifest, cfg.tz)
+        st = m.db.execute("SELECT status FROM files WHERE id=?", (c["file"]["id"],)).fetchone()[0]
+        m.close()
+        assert st in ("processed", "pending-conflict")
+        # Settings > Endpoints decides the list
+        cfg.endpoints_move_list = ["sorted/code"]
+        assert [e.key for e in endpoints.move_list(cfg)] == ["sorted/code"]
+    finally:
+        fake.close()

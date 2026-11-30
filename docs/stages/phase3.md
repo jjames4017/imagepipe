@@ -152,7 +152,19 @@ repeat that work.
 **A real run** applies the automatic decisions; the rest wait on the Review tab
 (*waiting for you*) and never hold a batch up. There, **Accept** does what was
 proposed and **Reject** keeps the photo where it is. Every button has a **?**
-saying what it will do. Click a picture to see it about three times bigger.
+saying what it will do. Click a picture to see it bigger (0.9.9, #121): one or two
+pictures open side by side as large as the screen allows; three or more open about
+three times bigger in a box you scroll sideways. Click outside the pictures to close.
+**Previous**, **Next**, **Go to next undecided** and the links from Process batch go
+to the top of the page (#120).
+
+- **Not a photo? cards (0.9.9, #119)** - screenshots, memes, documents and other
+  non-photos - have a **Move to** list of endpoints (sorted categories, excluded and
+  quarantine folders), preselected to what ImagePipe proposed. **Move** sends the
+  file there (to its own category it simply stays); **Ignore** keeps it where it is.
+  `excluded/18-junk` is for files you just want removed. The list is set in
+  **Settings → Endpoints** (see the [web UI](../web-ui.md)); the proposed endpoint is
+  always offered.
 
 - **Duplicates and crops (0.9.7, #107)** show **Image 1** and **Image 2**; the one
   ImagePipe recommends keeping is marked *recommended*, with the reason. Buttons:
@@ -169,8 +181,8 @@ saying what it will do. Click a picture to see it about three times bigger.
 - **Corrupt (#106)** on every card: the whole file moves to
   `sorted/excluded/10-corrupt` (on a duplicate or crop card: image 1).
 - **Every card without a choice on the page at once (#105)**: the bar's list gives
-  them the **recommended choice** (Accept for screenshots, documents, small photos,
-  duplicates and crops - keeping the recommended image; ScanSplitter for album
+  them the **recommended choice** (Move to the proposed endpoint for *Not a photo?*
+  cards; Accept for small photos, duplicates and crops - keeping the recommended image; ScanSplitter for album
   pages; the recommended photo only for a group), **move nothing** (keep / keep
   both / ignore), **ScanSplitter**, **Document** or **Corrupt**, where that card has
   it. Cards already chosen are left alone; any card can still be changed. The

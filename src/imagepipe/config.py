@@ -74,6 +74,7 @@ class Config:
     phase3: "Phase3Config | None" = None
     id_prefix: str = "IP"                                         # new pipeline IDs start with this
     id_prefixes_earlier: list[str] = field(default_factory=list)  # still recognised in names and metadata
+    endpoints_move_list: list[str] | None = None                  # Settings > Endpoints (#119); None = defaults
 
     @property
     def tz(self) -> ZoneInfo:
@@ -103,6 +104,19 @@ def _known(cls, values: dict, section: str):
             hint = " (YAML reads unquoted on/off/yes/no as true/false - check the key names)"
         raise ConfigError(f"Unknown key(s) in '{section}': {', '.join(sorted(unknown))}{hint}")
     return cls(**values)
+
+
+def _move_list(data) -> list[str] | None:
+    if data is None:
+        return None
+    if not isinstance(data, dict) or set(map(str, data)) - {"move_list"}:
+        raise ConfigError("'endpoints' takes only 'move_list' (a list of endpoints)")
+    v = data.get("move_list")
+    if v is None:
+        return None
+    if not isinstance(v, list) or not all(isinstance(x, str) and "/" in x for x in v):
+        raise ConfigError("endpoints.move_list must be a list like sorted/documents, excluded/18-junk")
+    return [str(x) for x in v]
 
 
 def load_config(path: str | os.PathLike | None = None) -> Config:
@@ -148,7 +162,7 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
     if not isinstance(notify.events, list) or not all(isinstance(e, str) for e in notify.events):
         raise ConfigError("notify.events must be a list of event names, e.g. [finished, error]")
 
-    known_top = {"timezone", "manifest", "log_dir", "reports_dir", "sources", "catalogue", "notify", "triage",
+    known_top = {"timezone", "manifest", "log_dir", "reports_dir", "sources", "catalogue", "notify", "triage", "endpoints",
                  "tools", "phase2", "photoprism_export", "id_prefix", "id_prefixes_earlier", "phase3"}
     unknown = {str(k) for k in data} - known_top
     if unknown:
@@ -186,4 +200,5 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         phase2=parse_phase2(data.get("phase2")),
         photoprism_export=parse_ppexport(data.get("photoprism_export")),
         phase3=parse_phase3(data.get("phase3")),
+        endpoints_move_list=_move_list(data.get("endpoints")),
     )

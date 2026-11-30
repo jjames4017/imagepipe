@@ -326,6 +326,24 @@ def test_write_failed_conflict_via_web(tmp_path, monkeypatch):
     assert list((stack / "sorted" / "excluded" / "17-write-failed").iterdir())
 
 
+def test_endpoints_in_settings_schema(tmp_path, monkeypatch):
+    from tests.test_phase2 import make_cfg
+
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    sch = App(cfg.path).schema()
+    f = next(s for s in sch if s["section"] == "endpoints")["fields"][0]
+    assert "sorted/documents" in f["choices"] and "excluded/18-junk" in f["choices"]
+    assert "sorted/documents" in f["default"] and "excluded/08-size-dup" not in f["default"]
+    import yaml
+
+    from imagepipe.config import load_config
+
+    data = yaml.safe_load(cfg.path.read_text())
+    data["endpoints"] = {"move_list": ["sorted/code", "excluded/18-junk"]}
+    cfg.path.write_text(yaml.safe_dump(data))
+    assert load_config(cfg.path).endpoints_move_list == ["sorted/code", "excluded/18-junk"]
+
+
 def test_conflicts_staged_choices_then_process(tmp_path, monkeypatch):
     """0.9.6: a choice is only saved (similar ones too); Process batch refuses while one has no choice."""
     import shutil as _sh

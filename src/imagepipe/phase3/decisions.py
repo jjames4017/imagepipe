@@ -22,6 +22,7 @@ from imagepipe.phase3.run import (
     CHOICES,
     Stale,
     apply_review,
+    choice_valid,
     close_review,
     last_conflict,
     settle_merge,
@@ -75,7 +76,7 @@ def save(cfg, scope: str, items: list[dict]) -> dict:
                 rv = m.db.execute("SELECT * FROM reviews WHERE id=?", (rid,)).fetchone()
                 if rv is None or rv["status"] != "pending":
                     continue
-                if choice == "group" or (choice and choice not in CHOICES.get(rv["kind"], ())):
+                if choice == "group" or (choice and not choice_valid(cfg, rv, choice)):
                     raise ValueError(f"'{choice}' isn't a choice for a {rv['kind']} card")
                 m.db.execute("UPDATE reviews SET choice=?, choice_at=?, group_keep=NULL, date_pick=? WHERE id=?",
                              (choice or None, now, json.dumps(pick) if pick else None, rid))
@@ -168,6 +169,8 @@ def status(cfg, scope: str, batch: str = "", field: str = "", page_size: int = 2
 def effects(rv, choice: str) -> tuple[set, set]:
     """(photos the choice moves, photos it keeps as the better copy)"""
     k = rv["kind"]
+    if choice.startswith("move:"):
+        return {rv["file_id"]}, set()
     if choice == "corrupt":
         return {rv["file_id"]}, set()
     if choice == "group":  # a group card: what it keeps and moves among this card's two photos (#108)
