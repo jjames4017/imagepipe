@@ -912,7 +912,34 @@ def make_handler(app: App):
     return Handler
 
 
+def _merge_cards_once(config_path: Path) -> None:
+    """On start: waiting Review cards that share a photo become one card each (#129). Never stops the web UI."""
+    try:
+        from imagepipe.config import load_config
+        from imagepipe.manifest import Manifest
+        from imagepipe.phase3.decisions import merge_shared
+        from imagepipe.phase3.run import p3_schema
+
+        cfg = load_config(config_path)
+        if not cfg.manifest.exists():
+            return
+        m = Manifest(cfg.manifest, cfg.tz)
+        try:
+            tables = {r[0] for r in m.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "reviews" in tables:
+                p3_schema(m.db)
+                st = merge_shared(m.db, m.now())
+                if st["merged"] or st["cleared"]:
+                    print(f"Review cards: {st['merged']} merged into the card for the same pair, {st['cleared']} "
+                          "card(s) with clashing choices cleared to choose again", file=sys.stderr, flush=True)
+        finally:
+            m.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"Review cards not merged on start: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+
 def serve(config_path: Path, host: str = "0.0.0.0", port: int = 8020) -> int:
+    _merge_cards_once(config_path)
     app = App(config_path)
     httpd = ThreadingHTTPServer((host, port), make_handler(app))
     httpd.daemon_threads = True

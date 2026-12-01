@@ -706,10 +706,8 @@ async function processBatch(scope, prefix, kind, field) {
   if (!st.total) return showMsg($(`#${prefix}-msg`), `Nothing waiting for ${what}.`, true);
   if (st.undecided) return showHtml($(`#${prefix}-msg`), `${st.undecided.toLocaleString()} of ${st.total.toLocaleString()} ` +
     `card(s) in ${esc(what)} have no choice yet - nothing was done. Pages to look at: ` + pageLinks(prefix, st.undecided_pages), false);
-  if (st.clashes.length) return showHtml($(`#${prefix}-msg`), "These choices clash - change one of each, then process again: " +
-    st.clashes.map(c => `${esc(c.pipeline_id || c.file_id)} (${esc(c.why)}: ` + c.cards.map((n, i) => c.pages && c.pages[i] ?
-      `card ${n} <a data-goto="${prefix}" data-page="${c.pages[i]}">page ${c.pages[i]}</a>` : `card ${n}`).join(", ") + ")").join("; "), false);
-  if (!confirm(`Process ${st.total.toLocaleString()} choice(s) for ${what}?\n\n` + (scope === "reviews" ?
+  const clash = st.clashes.length ? `\n\n${st.clashes.length} photo(s) have clashing choices: those cards are put back here to choose again (with a note), and everything else is done.` : "";
+  if (!confirm(`Process ${st.total.toLocaleString()} choice(s) for ${what}?${clash}\n\n` + (scope === "reviews" ?
       "Photos MOVE as chosen, duplicates are merged into the kept copy, and album pages chosen for ScanSplitter are sent there." :
       "Chosen dates and locations are WRITTEN into the photos, and write failures are acted on (files may MOVE)."))) return;
   try { await api("/api/job/start", {kind, options: {batch, field: field || ""}}); lineCount = 0; $("#log").textContent = "";
@@ -988,6 +986,7 @@ function renderGroup(it) {
     <div class="thumbs">${figs}</div>
     <div class="row" style="margin:6px 0"><button class="b${all ? " chosen" : ""}" data-keepall="${it.id}">Keep all</button>${HELP("They are all different photos (for example a burst): every picture stays and carries on to the library, nothing is merged, and they are recorded as different photos - never matched as duplicates again. Click again to clear.")}
       ${dupToSel(it, it.photos)}</div>
+    ${it.note ? `<div class="muted">${esc(it.note)}</div>` : ""}
     <div>Pick the photo(s) to keep: every other one is merged into the recommended kept photo (or the first kept one) and moves to the place picked above (08-size-dup unless you change it).
       ${HELP("These cards all share photos, so they are decided together: one choice for the whole group, no clashes. Keep this one / Move this one switches one picture; Keep only this one keeps it and moves all the others. At least one picture is always kept. Nothing moves until Process batch.")}</div>
     <div class="muted">${pairs}</div></div>`;

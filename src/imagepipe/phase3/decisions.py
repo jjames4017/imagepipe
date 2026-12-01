@@ -129,13 +129,17 @@ def _save_group(cfg, m, card_ids: list[int], keep: list[int], now: str, pick: di
 
 # -- where things stand -------------------------------------------------------------------------------
 def _rows(db, scope: str, batch: str = "", field: str = "") -> list:
-    """Pending cards in the order the tab shows them."""
+    """Pending cards in the order the tab shows them (without duplicate/crop cards waiting behind another, #129)."""
     if scope == "reviews":
+        from imagepipe.phase3.run import hidden_cards
+
         where, params = "status='pending'", []
         if batch:
             where += " AND batch=?"
             params.append(batch)
-        return db.execute(f"SELECT * FROM reviews WHERE {where} ORDER BY kind, id", params).fetchall()
+        hide = hidden_cards(db)
+        return [r for r in db.execute(f"SELECT * FROM reviews WHERE {where} ORDER BY kind, id", params).fetchall()
+                if r["id"] not in hide]
     w, params = cf.listing_where(db, "pending", field, batch)
     return db.execute(f"SELECT c.*, f.batch AS batch FROM conflicts c JOIN files f ON f.id = c.file_id WHERE {w} "
                       "ORDER BY c.signature, c.id", params).fetchall()
@@ -199,6 +203,103 @@ def effects(rv, choice: str) -> tuple[set, set]:
     return set(), set()
 
 
+CHOICE_WORDS = {"accept": "move image 1", "swap": "keep image 1", "reject": "keep both", "corrupt": "corrupt",
+                "group": "group"}
+
+
+def _said(rv) -> str:
+    c = rv["choice"] or ""
+    if c == "group":
+        return f"card {rv['id']}: keep {', '.join(map(str, json.loads(rv['group_keep'] or '[]')))}"
+    return f"card {rv['id']}: {CHOICE_WORDS.get(c, c)} ({rv['file_id']} / {rv['other_id']})"
+
+
+def _uf(pairs):
+    parent: dict = {}
+
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for a, b in pairs:
+        parent[find(a)] = find(b)
+    return find
+
+
+def merge_shared(db, now: str) -> dict:
+    """One card per photo (#129): waiting duplicate/crop cards that share a photo become one card. The same pair on
+    several cards -> one pair card (the others closed as merged); 3+ photos -> one group card (all in the first
+    card's batch). Choices that agree are kept; choices that clash are cleared with a note showing them all."""
+    rows = db.execute("SELECT * FROM reviews WHERE status='pending' AND kind IN ('duplicate', 'crop') "
+                      "AND other_id IS NOT NULL ORDER BY id").fetchall()
+    find = _uf([(r["file_id"], r["other_id"]) for r in rows])
+    comps: dict = {}
+    for r in rows:
+        comps.setdefault(find(r["file_id"]), []).append(r)
+    stats = {"merged": 0, "cleared": 0}
+    for cards in comps.values():
+        if len(cards) < 2:
+            continue
+        lead = cards[0]
+        photos = {c["file_id"] for c in cards} | {c["other_id"] for c in cards}
+        chosen = [c for c in cards if c["choice"]]
+        eff = {(frozenset(effects(c, c["choice"])[0]), frozenset(effects(c, c["choice"])[1]), c["move_to"] or "")
+               for c in chosen if c["choice"] != "group"}
+        grp = {c["group_keep"] for c in chosen if c["choice"] == "group"}
+        moved = set().union(*(e[0] for e in eff)) if eff else set()
+        kept = set().union(*(e[1] for e in eff)) if eff else set()
+        clash = bool(moved & kept) or len(grp) > 1 or (grp and eff)
+        if len(photos) == 2:
+            if len(eff) > 1:
+                clash = True
+            choice = lead["choice"]
+            if not clash and eff and not choice:
+                mv, kp, to = next(iter(eff))
+                choice = next((c for c in ("accept", "swap", "reject", "corrupt")
+                               if (frozenset(effects(lead, c)[0]), frozenset(effects(lead, c)[1])) == (mv, kp)), None)
+                db.execute("UPDATE reviews SET choice=?, choice_at=?, move_to=? WHERE id=?",
+                           (choice, now, to or None, lead["id"]))
+            for c in cards[1:]:
+                db.execute("UPDATE reviews SET status='merged', note=? WHERE id=?",
+                           (f"same pair as card {lead['id']} - one card per photo", c["id"]))
+                stats["merged"] += 1
+            if clash:
+                db.execute("UPDATE reviews SET choice=NULL, group_keep=NULL, note=? WHERE id=?",
+                           (("Earlier choices clashed - choose again: " + "; ".join(_said(c) for c in chosen))[:500],
+                            lead["id"]))
+                stats["cleared"] += 1
+        else:
+            for c in cards[1:]:
+                if c["batch"] != lead["batch"]:
+                    db.execute("UPDATE reviews SET batch=? WHERE id=?", (lead["batch"], c["id"]))
+            if clash:
+                note = ("Earlier choices clashed - choose again: " + "; ".join(_said(c) for c in chosen))[:500]
+                db.execute(f"UPDATE reviews SET choice=NULL, group_keep=NULL, note=? WHERE id IN "
+                           f"({','.join('?' * len(cards))})", [note] + [c["id"] for c in cards])
+                stats["cleared"] += 1
+            stats["merged"] += 0
+    db.commit()
+    return stats
+
+
+def close_orphans(p) -> int:
+    """Duplicate/crop cards whose photo was moved, split or excluded by another card are closed (#129)."""
+    n = 0
+    for rv in p.m.db.execute("SELECT * FROM reviews WHERE status='pending' AND kind IN ('duplicate', 'crop')"):
+        for fid in (rv["file_id"], rv["other_id"]):
+            f = p.row(fid) if fid else None
+            if f is None or f["status"] in ("excluded", "splitting"):
+                from imagepipe.phase3.run import close_review
+
+                close_review(p, rv, None, note=f"photo {f['pipeline_id'] if f else fid} was moved or split by "
+                             "another card - nothing left to choose", status="closed")
+                n += 1
+                break
+    p.m.db.commit()
+    return n
+
+
 def clashes(db, rows: list, page_of: dict | None = None) -> list[dict]:
     """Cards whose choices can't all be done: a photo moved by two cards, or moved by one and kept by another.
     A group card counts once, whichever of its cards name the photo. page_of: card id -> page (#9: links)."""
@@ -233,6 +334,12 @@ class NotReady(ValueError):
 
 def process(cfg, scope: str, batch: str = "", field: str = "") -> dict:
     _check_scope(scope)
+    if scope == "reviews":
+        m = _open(cfg)
+        try:
+            merge_shared(m.db, m.now())
+        finally:
+            m.close()
     st = status(cfg, scope, batch, field)
     what = f"batch {batch}" if batch else "every batch"
     if not st["total"]:
@@ -241,10 +348,22 @@ def process(cfg, scope: str, batch: str = "", field: str = "") -> dict:
     if st["undecided"]:
         raise NotReady(f"{st['undecided']:,} of {st['total']:,} card(s) for {what} have no choice yet - on page(s) "
                        f"{', '.join(map(str, st['undecided_pages'][:40]))}. Nothing was done.")
-    if st["clashes"]:
-        raise NotReady("These choices clash - change one of each: " + "; ".join(
-            f"{c['pipeline_id'] or c['file_id']} ({c['why']}: cards {', '.join(map(str, c['cards']))})"
-            for c in st["clashes"][:20]) + ". Nothing was done.")
+    put_back = 0
+    if st["clashes"]:  # safety net (#129): the rest is done; clashing cards come back for a new choice
+        m = _open(cfg)
+        try:
+            ids = sorted({i for c in st["clashes"] for i in c["cards"]})
+            for c in st["clashes"]:
+                note = (f"These choices clashed ({c['why']}) on {c['pipeline_id'] or c['file_id']} - cards "
+                        f"{', '.join(map(str, c['cards']))}: choose again")[:500]
+                m.db.execute(f"UPDATE reviews SET choice=NULL, group_keep=NULL, note=? WHERE id IN "
+                             f"({','.join('?' * len(c['cards']))})", [note] + list(c["cards"]))
+            m.db.commit()
+            put_back = len(ids)
+        finally:
+            m.close()
+        say(f"{put_back:,} card(s) with clashing choices were put back on the Review tab to choose again "
+            "(see their notes); everything else carries on.")
     out_dir = cfg.reports_dir / "decisions"
     out_dir.mkdir(parents=True, exist_ok=True)
     report = out_dir / f"process-{scope}-{batch or 'all'}-{datetime.now(cfg.tz):%Y%m%d-%H%M%S}.csv"
@@ -269,8 +388,10 @@ def process(cfg, scope: str, batch: str = "", field: str = "") -> dict:
     failed = sum(1 for r in rows_out if r[6] == "failed")
     closed = sum(1 for r in rows_out if r[6] == "closed")
     say(f"Done: {done:,}" + (f", closed with nothing left to do: {closed:,}" if closed else "") +
-        f", couldn't be done: {failed:,}" + (" (they keep their choice - see the report)" if failed else ""))
-    return {"status": status_, "done": done, "failed": failed, "closed": closed, "report": str(report)}
+        f", couldn't be done: {failed:,}" + (" (they keep their choice - see the report)" if failed else "") +
+        (f", put back to choose again: {put_back:,}" if put_back else ""))
+    return {"status": status_, "done": done, "failed": failed, "closed": closed, "put_back": put_back,
+            "report": str(report)}
 
 
 def _process_conflicts(cfg, batch: str, field: str, rows_out: list) -> None:
@@ -363,7 +484,7 @@ def _process_reviews(cfg, batch: str, rows_out: list) -> None:
                          f["current_path"] if f else "", choice, result, str(msg)[:300]])
 
     try:
-        rows = _rows(p.m.db, "reviews", batch)
+        rows = [r for r in _rows(p.m.db, "reviews", batch) if r["choice"]]
         groups = link_groups([r for r in rows if r["choice"] == "group"])
         in_group = {c["id"] for g in groups for c in g}
         todo = sorted((r for r in rows if r["id"] not in in_group),
@@ -440,6 +561,9 @@ def _process_reviews(cfg, batch: str, rows_out: list) -> None:
                     say(f"Split photos not fetched yet: {exc} (Run tab > Fetch split photos later)")
         if pdf_send:
             _resend_pdfs(cfg, p, pdf_send, out)
+        gone = close_orphans(p)
+        if gone:
+            say(f"{gone:,} duplicate/crop card(s) closed: their photo was moved or split by another card")
         p.m.finish_run(p.run_id, "finished", {})
     finally:
         p.close()
