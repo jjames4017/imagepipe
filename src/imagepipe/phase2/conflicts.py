@@ -126,6 +126,118 @@ def add(m, file_id: int, field: str, signature: str, cands: list[dict], rec: dic
     return cur.lastrowid
 
 
+# -- one merge card per photo (#132) ------------------------------------------------------------------
+# A merge (duplicates, Review tab cards) compares the kept photo ("exif-kept"/"gps-kept") with its copies. Every copy
+# merged later goes onto the photo's waiting merge card instead of a new card for the same photo.
+KEPT_KEY = {"date": "exif-kept", "gps": "gps-kept"}
+
+
+def _same(field: str, a: dict, b: dict) -> bool:
+    if field == "date":
+        return dates_agree(a, b)
+    return gps_agree((float(a["lat"]), float(a["lon"])), (float(b["lat"]), float(b["lon"])))
+
+
+def _exact(field: str, a: dict, b: dict) -> bool:
+    if field == "date":
+        return a.get("date") == b.get("date") and (a.get("offset") or None) == (b.get("offset") or None)
+    return abs(float(a["lat"]) - float(b["lat"])) < 1e-9 and abs(float(a["lon"]) - float(b["lon"])) < 1e-9
+
+
+def combine(field: str, lists: list[list[dict]]) -> list[dict]:
+    """The kept photo's value first, then every copy whose value differs from all before it, numbered copy 1, 2..."""
+    kept_key = KEPT_KEY[field]
+    flat = [c for cands in lists for c in cands]
+    out = [next(c for c in flat if c["key"] == kept_key)]
+    for c in flat:
+        if c["key"] != kept_key and not any(_same(field, c, o) for o in out):
+            n = len(out)
+            out.append({**c, "key": f"{'exif' if field == 'date' else 'gps'}-copy{n}",
+                        "source": f"copy {n} (EXIF)" if field == "date" else f"copy {n}"})
+    return out
+
+
+def _merge_card(db, file_id: int, field: str):
+    rows = db.execute("SELECT * FROM conflicts WHERE file_id=? AND field=? AND status='pending' ORDER BY id",
+                      (file_id, field)).fetchall()
+    return [r for r in rows if any(c["key"] == KEPT_KEY[field] for c in json.loads(r["candidates"]))]
+
+
+def _rank(db, field: str, cands: list[dict]) -> tuple[str, dict | None]:
+    if field == "date":
+        return date_conflict(cands)
+    f = db.execute("SELECT camera_model, date_taken FROM files WHERE id=?", (cands[0]["file_id"],)).fetchone()
+    return gps_conflict(db, cands, f["camera_model"] if f else None, f["date_taken"] if f else None,
+                        {c["file_id"] for c in cands})
+
+
+def _remap(card, choice: str | None, cands: list[dict], rec: dict | None) -> str | None:
+    """The same choice on the new candidate list (keys are renumbered), or None when it no longer exists."""
+    if not choice:
+        return None
+    if choice == "notsame":
+        return choice
+    value = _pick(card, choice)
+    if value is None:
+        return None
+    field = card["field"]
+    for c in cands:  # the candidate with that value (so Recommended and the same copy count as one choice)
+        if _exact(field, value, c) and c.get("file_id") == value.get("file_id"):
+            return c["key"]
+    key = next((c["key"] for c in cands if _exact(field, value, c)), None)
+    if key is None and choice == "recommended" and rec and _exact(field, value, rec):
+        return "recommended"  # e.g. a time-zone fix: not one of the copies' values
+    return key
+
+
+def add_merge(m, file_id: int, field: str, cands: list[dict], rank=None) -> int:
+    """A merge's date/location disagreement: added to the photo's waiting merge card, or a new card when none waits.
+    rank(cands) -> (signature, recommendation); default date_conflict/gps_conflict. Returns the card id."""
+    rank = rank or (lambda cs: _rank(m.db, field, cs))
+    waiting = _merge_card(m.db, file_id, field)
+    if not waiting:
+        sig, rec = rank(cands)
+        return add(m, file_id, field, sig, cands, rec)
+    card = waiting[0]
+    old = json.loads(card["candidates"])
+    new = combine(field, [old, cands])
+    if len(new) == len(old):
+        return card["id"]  # nothing new: the card already shows these values
+    sig, rec = rank(new)
+    choice = _remap(card, card["choice"], new, rec)
+    m.db.execute("UPDATE conflicts SET candidates=?, signature=?, recommended=?, choice=? WHERE id=?",
+                 (json.dumps(new), sig, json.dumps(rec) if rec else None, choice, card["id"]))
+    return card["id"]
+
+
+def merge_waiting_cards(m) -> dict:
+    """Older runs left several merge cards for one photo (#132): they become one card per photo and field.
+    Choices that agree are kept; differing ones are cleared to choose again. The others are closed as 'merged'."""
+    stats = {"merged": 0, "cleared": 0}
+    groups = m.db.execute("SELECT file_id, field FROM conflicts WHERE status='pending' AND field IN ('date', 'gps') "
+                          "GROUP BY file_id, field HAVING COUNT(*) > 1").fetchall()
+    for g in groups:
+        cards = _merge_card(m.db, g["file_id"], g["field"])
+        if len(cards) < 2:
+            continue
+        field, base = g["field"], cards[0]
+        new = combine(field, [json.loads(c["candidates"]) for c in cards])
+        sig, rec = _rank(m.db, field, new)
+        picks = {_remap(c, c["choice"], new, rec) if c["choice"] else None for c in cards} - {None}
+        lost = any(c["choice"] and _remap(c, c["choice"], new, rec) is None for c in cards)
+        choice = picks.pop() if len(picks) == 1 and not lost else None
+        if choice is None and any(c["choice"] for c in cards):
+            stats["cleared"] += 1
+        m.db.execute("UPDATE conflicts SET candidates=?, signature=?, recommended=?, choice=? WHERE id=?",
+                     (json.dumps(new), sig, json.dumps(rec) if rec else None, choice, base["id"]))
+        for c in cards[1:]:
+            m.db.execute("UPDATE conflicts SET status='merged', chosen=?, resolved_at=? WHERE id=?",
+                         (json.dumps({"merged_into": base["id"]}), m.now(), c["id"]))
+            stats["merged"] += 1
+    m.db.commit()
+    return stats
+
+
 # -- write failures (a photo whose ID couldn't be written) -----------------------------------------
 WRITE_EXCLUDED = "17-write-failed"
 PNG_FROM = {"bmp", "tif", "tiff", "gif"}

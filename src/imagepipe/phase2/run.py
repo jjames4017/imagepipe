@@ -675,14 +675,16 @@ class Phase2:
             self.m.event(self.run_id, k["id"], STAGE, "merged" if ok else "merge-failed",
                          json.dumps({"tags": sorted(tags), "faces": bool(new_regions), "result": msg}))
             self.stats["merged" if ok else "merge-failed"] += 1
+        # one merge card per photo (#132): a later copy goes onto the photo's waiting card
+        self.merge_conflicts = []
         if len(date_cands) > 1:
-            sig, rec = cf.date_conflict(date_cands)
-            cf.add(self.m, k["id"], "date", sig, date_cands, rec)
+            self.merge_conflicts.append(cf.add_merge(self.m, k["id"], "date", date_cands))
             self.stats["conflicts:date"] += 1
         if len(gps_cands) > 1:
-            ids_ = {c["file_id"] for c in gps_cands}
-            sig, rec = cf.gps_conflict(self.m.db, gps_cands, k["camera_model"], k["date_taken"], ids_)
-            cf.add(self.m, k["id"], "gps", sig, gps_cands, rec)
+            self.merge_conflicts.append(cf.add_merge(
+                self.m, k["id"], "gps", gps_cands,
+                lambda cs: cf.gps_conflict(self.m.db, cs, k["camera_model"], k["date_taken"],
+                                           {c["file_id"] for c in cs})))
             self.stats["conflicts:gps"] += 1
         if len(date_cands) > 1 or len(gps_cands) > 1:
             if k["status"] == "processed":  # an earlier keeper, already through stage 2

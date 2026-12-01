@@ -1192,8 +1192,12 @@ def settle_merge(p, keeper_id: int, before: int, pick: dict | None) -> list[str]
     from imagepipe.phase2 import conflicts as cf
 
     out = []
-    for c in p.m.db.execute("SELECT * FROM conflicts WHERE file_id=? AND status='pending' AND id > ? AND field IN "
-                            "('date', 'gps')", (keeper_id, before)).fetchall():
+    touched = list(getattr(p, "merge_conflicts", None) or [])  # a waiting card this merge added to (#132)
+    marks = ",".join("?" * len(touched)) or "NULL"
+    for c in p.m.db.execute(f"SELECT * FROM conflicts WHERE file_id=? AND status='pending' AND (id > ? OR id IN "
+                            f"({marks})) AND field IN ('date', 'gps')", (keeper_id, before, *touched)).fetchall():
+        if c["id"] <= before and c["choice"]:
+            continue  # an older card with a choice you saved: Process batch on the Conflicts tab does that one
         want = (pick or {}).get(c["field"]) or keeper_id
         cand = next((x for x in json.loads(c["candidates"]) if x.get("file_id") == want), None)
         if cand is None:
