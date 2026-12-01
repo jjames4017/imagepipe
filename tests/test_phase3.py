@@ -55,7 +55,8 @@ class FakeServers:
             def do_GET(self):
                 if self.path == "/health":
                     return self.send({"ok": True, "model": "fake-siglip", "device": "cuda",
-                                      "gpu": {"name": "Fake GPU", "total_mb": 16000, "free_mb": 12000}, "dim": 256})
+                                      "gpu": {"name": "Fake GPU", "total_mb": 16000, "free_mb": 12000}, "dim": 256,
+                                      "geo": True})
                 if self.path == "/api/tags":
                     return self.send({"models": [{"name": "fake-vl"}]})
                 self.send({}, 404)
@@ -75,6 +76,10 @@ class FakeServers:
                         logits.append([8.0 if c == kind else 0.0 for c, _t in ft.LABELS] +
                                       [album] * len(ft.ALBUM_LABELS))
                     return self.send({"embeddings": embs, "logits": logits})
+                if self.path == "/geo":  # GeoCLIP (phase 4): somewhere near Rotorua, NZ
+                    fake.calls["geo"] = fake.calls.get("geo", 0) + 1
+                    return self.send({"guesses": [{"lat": -38.137, "lon": 176.251, "confidence": 72.0, "top": []}
+                                                  for _ in data["images"]]})
                 if self.path == "/api/generate" and "bbox_2d" in data.get("prompt", ""):  # photo boxes (#109)
                     fake.calls["boxes"] = fake.calls.get("boxes", 0) + 1
                     return self.send({"response": json.dumps({"photos": [
@@ -242,13 +247,22 @@ def test_ml_server_handler():
         def embed(self, images, labels):
             return [[1.0, 0.0, 0.0] for _ in images], [[0.5] * len(labels) for _ in images] if labels else None
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(Stub()))
+    class Geo:  # GeoCLIP stand-in (phase 4)
+        available = True
+
+        def guess(self, images):
+            return [{"lat": 1.0, "lon": 2.0, "confidence": 55.0, "top": []} for _ in images]
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(Stub(), Geo()))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         ml = ft.ML(f"http://127.0.0.1:{srv.server_address[1]}")
-        assert ml.health()["model"] == "stub"
+        assert ml.health()["model"] == "stub" and ml.health()["geo"] is True
         embs, logits = ml.embed([ft.jpeg_b64(picture(1, size=(64, 48)))])
         assert embs == [[1.0, 0.0, 0.0]] and len(logits[0]) == len(ft.LABELS) + len(ft.ALBUM_LABELS)
+        assert ml.geo([ft.jpeg_b64(picture(1, size=(64, 48)))]) == [{"lat": 1.0, "lon": 2.0, "confidence": 55.0,
+                                                                      "top": []}]
+        assert mod._km((0, 0), (0, 1)) == pytest.approx(111.2, abs=0.2)
     finally:
         srv.shutdown()
 

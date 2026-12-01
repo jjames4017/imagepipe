@@ -427,6 +427,16 @@ class ML:
         return res["embeddings"], res.get("logits") or [[0.0] * (len(LABELS) + len(ALBUM_LABELS))] * len(images_b64)
 
 
+    def scores(self, images_b64: list[str], labels: list[str]) -> list[list[float]]:
+        """SigLIP logits for these labels (image x label)."""
+        res = _post(f"{self.url}/embed", {"images": images_b64, "labels": labels})
+        return res.get("logits") or [[0.0] * len(labels)] * len(images_b64)
+
+    def geo(self, images_b64: list[str]) -> list[dict]:
+        """GeoCLIP guesses: [{lat, lon, confidence 0-100, top}] (phase 4)."""
+        return _post(f"{self.url}/geo", {"images": images_b64})["guesses"]
+
+
 def album_score(logits: list[float]) -> float:
     """0-100: the best of the ALBUM_LABELS on its own (sigmoid), from the logits embed() returns."""
     import math

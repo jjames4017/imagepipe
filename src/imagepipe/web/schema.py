@@ -187,6 +187,22 @@ PHASE2 = [
              "later only affects photos moved after the change"},
 ]
 
+PHASE4 = [
+    {"key": "neighbour_hours", "type": "float", "label": "Time neighbours: within (hours)", "default": 2.0,
+     "help": "A photo without GPS gets the location of same-camera photos taken this close in time"},
+    {"key": "neighbour_km", "type": "float", "label": "Time neighbours: before and after within (km)", "default": 5.0,
+     "help": "Applied automatically only when there's a GPS photo before AND after and they are this close to each "
+             "other; otherwise it goes to the Conflicts tab"},
+    {"key": "guess_confidence", "type": "float", "label": "Place guesses: review from (%)", "default": 60.0,
+     "help": "GeoCLIP / Ollama guesses this sure or more go to the Conflicts tab as a place keyword; below: ignored"},
+    {"key": "geoclip", "type": "bool", "label": "Guess places from the picture (GeoCLIP)", "default": True},
+    {"key": "geoclip_scans", "type": "bool", "label": "Also guess places for scans and album photos",
+     "default": False, "help": "Off until the GeoCLIP test shows it works on old prints"},
+    {"key": "use_ollama", "type": "bool", "label": "Ask Ollama when GeoCLIP is unsure", "default": True},
+    {"key": "digital_since", "type": "int", "label": "Digital-camera dates before this year are wrong",
+     "default": 1990},
+]
+
 PHASE3 = [
     {"key": "auto_similarity", "type": "int", "label": "Duplicates: automatic at or above (%)", "default": 97,
      "help": "Both checks (image model and perceptual hash) must reach this for a duplicate to be moved without asking"},
@@ -257,6 +273,10 @@ SCHEMA = [
                  "quarantine folder. Ticked ones are offered in the Review tab's Move to list. A category you add later "
                  "is listed here unticked. Without this section the starting set is used"}],
      "help": "Destinations offered on the Review tab (#119). The list is filled from your categories and folders"},
+    {"section": "phase4", "label": "Phase 4", "optional": True, "fields": PHASE4,
+     "help": "Stage 7 dates and stage 8 location (#130). Dates: set by hand > camera EXIF > Takeout > XMP sidecar > "
+             "file name > folder/album (a guess); never the file's modified time. Location: time neighbours, then "
+             "GeoCLIP / Ollama guesses written as place keywords after review."},
     {"section": "phase3", "label": "Phase 3", "optional": True, "fields": PHASE3,
      "help": "Classify, similar duplicates and RAW working copies. Uses imagepipe-ml and Ollama (External tools)."},
     {"section": "photoprism_export", "label": "PhotoPrism export", "optional": True, "fields": PPEXPORT,

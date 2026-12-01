@@ -229,6 +229,14 @@ meanwhile) is **closed** with the reason, shown on the card under *decided* and 
 the report. A card that fails for another reason keeps its choice and stays waiting.
 The Conflicts tab works the same way.
 
+**One card per photo (0.10.0, #129).** Duplicate/crop cards that share a photo are one card: the same pair
+twice becomes one pair card, 3 or more photos one group card (moved into the first card's batch). A new card isn't
+made for a pair that already waits. Choices that agree are kept; clashing ones are cleared with a note showing
+them (on every start and before each Process batch). A duplicate/crop card on a photo that also has a *Not a
+photo?* or *Album page?* card waits, hidden, until that card is processed - and closes by itself if the photo was
+moved or split. If a clash still turns up at **Process batch**, everything else is done and only the clashing cards
+come back, choices cleared, with a note.
+
 **Cards made under older rules (0.9.10, #124).** Every card records the rules
 version that made it (cards from before 0.9.10 count as version 1). When an update
 changes a rule that affects cards, the Review or Conflicts tab shows *N waiting

@@ -56,6 +56,9 @@ JOBS = {
     "ppexport": "PhotoPrism export (copies files)",
     "phase3-dry": "Phase 3 (dry run)",
     "phase3-run": "Phase 3 (moves files)",
+    "phase4-dry": "Phase 4 dates and location (dry run)",
+    "phase4-run": "Phase 4 dates and location (writes into the photos)",
+    "phase4-geotest": "Phase 4: GeoCLIP test",
     "process-reviews": "Review: process batch",
     "process-conflicts": "Conflicts: process batch",
     "album-fetch": "Fetch split photos (album pages)",
@@ -128,8 +131,11 @@ def build_argv(job: str, opts: dict) -> list[str]:
             raise ValueError("Limit must be a whole number above 0")
         return ["photoprism-export"] + (["--dry-run"] if job == "ppexport-dry" else []) + \
             (["--limit", limit] if limit else [])
-    if job in ("phase3-dry", "phase3-run"):
-        argv = ["phase3", "run"] + (["--dry-run"] if job == "phase3-dry" else [])
+    if job in ("phase4-geotest",):
+        return ["phase4", "geotest"]
+    if job in ("phase3-dry", "phase3-run", "phase4-dry", "phase4-run"):
+        ph = job.split("-")[0]
+        argv = [ph, "run"] + (["--dry-run"] if job.endswith("-dry") else [])
         batch = str(opts.get("batch") or "").strip()
         if batch:
             if not all(c.isalnum() or c == "-" for c in batch):

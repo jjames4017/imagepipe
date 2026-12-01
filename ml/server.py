@@ -5,6 +5,10 @@ A small HTTP service (no web framework) that ImagePipe calls with batches of sma
     GET  /health   -> {"ok", "model", "device", "gpu": {name, total_mb, free_mb}|null, "dim"}
     POST /embed    {"images": [base64 JPEG...], "labels": ["a photo", ...]?}
                    -> {"embeddings": [[float...]...] (L2-normalised), "logits": [[float...]...]?}
+    POST /geo      {"images": [base64 JPEG...]}            (GeoCLIP, phase 4 - 0.10.0)
+                   -> {"guesses": [{"lat", "lon", "confidence", "top": [[lat, lon, prob]...]}...]}
+                   confidence (0-100) = GeoCLIP's probability share of its top 50 guesses lying within
+                   GEO_KM (200) km of its best guess: how sure it is of the area, not of the exact spot.
 
 `logits` (image x label) are SigLIP's similarity logits for the labels (scaled and biased the way the model
 was trained); ImagePipe turns them into a classification. Text embeddings for a set of labels are cached.
@@ -94,6 +98,67 @@ class SiglipBackend:
         return getattr(cfg, "hidden_size", None)
 
 
+GEO_KM = 200.0
+
+
+def _km(a, b) -> float:
+    import math
+
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 2 * 6371.0 * math.asin(min(1.0, math.sqrt(h)))
+
+
+class GeoBackend:
+    """GeoCLIP (pip package geoclip), loaded on first use: where a photo was probably taken."""
+
+    def __init__(self, device: str):
+        self.device = device
+        self.model = None
+        self.lock = threading.Lock()
+        self.error = None
+
+    @property
+    def available(self) -> bool:
+        try:
+            import importlib.util
+
+            return importlib.util.find_spec("geoclip") is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _load(self):
+        if self.model is None:
+            from geoclip import GeoCLIP
+
+            m = GeoCLIP()
+            try:
+                m.to(self.device)
+            except Exception:  # noqa: BLE001 - CPU only
+                pass
+            m.eval()
+            self.model = m
+        return self.model
+
+    def guess(self, images: list) -> list[dict]:
+        import tempfile
+
+        out = []
+        with self.lock:
+            model = self._load()
+            for im in images:
+                with tempfile.NamedTemporaryFile(suffix=".jpg") as tmp:
+                    im.save(tmp.name, "JPEG", quality=92)
+                    gps, prob = model.predict(tmp.name, top_k=50)
+                top = [[float(g[0]), float(g[1]), float(p)] for g, p in zip(gps.tolist(), prob.tolist())]
+                best = top[0]
+                total = sum(t[2] for t in top) or 1.0
+                near = sum(t[2] for t in top if _km(best, t) <= GEO_KM)
+                out.append({"lat": best[0], "lon": best[1], "confidence": round(100.0 * near / total, 1),
+                            "top": top[:10]})
+        return out
+
+
 def decode(images_b64: list) -> list:
     from PIL import Image
 
@@ -104,7 +169,7 @@ def decode(images_b64: list) -> list:
     return out
 
 
-def make_handler(backend):
+def make_handler(backend, geo=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             log.debug(fmt, *args)
@@ -120,11 +185,12 @@ def make_handler(backend):
         def do_GET(self):
             if self.path.rstrip("/") in ("/health", ""):
                 return self.send({"ok": True, "model": backend.name, "device": backend.device,
-                                  "gpu": backend.gpu(), "dim": backend.dim})
+                                  "gpu": backend.gpu(), "dim": backend.dim,
+                                  "geo": bool(geo is not None and geo.available)})
             self.send({"error": "not found"}, 404)
 
         def do_POST(self):
-            if self.path != "/embed":
+            if self.path not in ("/embed", "/geo"):
                 return self.send({"error": "not found"}, 404)
             n = int(self.headers.get("Content-Length") or 0)
             if n <= 0 or n > MAX_BODY:
@@ -134,10 +200,14 @@ def make_handler(backend):
                 imgs = req.get("images") or []
                 if not isinstance(imgs, list) or not imgs or len(imgs) > MAX_IMAGES:
                     return self.send({"error": f"send 1 to {MAX_IMAGES} images"}, 400)
+                if self.path == "/geo":
+                    if geo is None or not geo.available:
+                        return self.send({"error": "GeoCLIP isn't installed in this imagepipe-ml"}, 501)
+                    return self.send({"guesses": geo.guess(decode(imgs))})
                 labels = req.get("labels") or None
                 emb, logits = backend.embed(decode(imgs), labels)
             except Exception as exc:  # noqa: BLE001 - reported to the caller
-                log.exception("embed failed")
+                log.exception("%s failed", self.path)
                 return self.send({"error": f"{type(exc).__name__}: {exc}"}, 500)
             out = {"embeddings": emb}
             if logits is not None:
@@ -152,7 +222,7 @@ def main() -> None:
                         format="%(asctime)s %(levelname)s %(message)s")
     backend = SiglipBackend(os.environ.get("MODEL", "google/siglip2-so400m-patch16-384"))
     port = int(os.environ.get("PORT", "8030"))
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(backend))
+    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(backend, GeoBackend(backend.device)))
     log.info("imagepipe-ml listening on :%d (%s, %s)", port, backend.name, backend.device)
     srv.serve_forever()
 

@@ -284,7 +284,7 @@ def resolve(m, tools, conflict_id: int, choice: str, apply_similar: bool = False
             skipped += 1
             continue
         f = m.db.execute("SELECT * FROM files WHERE id=?", (c["file_id"],)).fetchone()
-        ok, msg = write_choice(tools, f, c["field"], value)
+        ok, msg = (True, "nothing written") if value.get("none") else write_choice(tools, f, c["field"], value)
         if not ok:
             failed.append({"id": c["id"], "path": f["current_path"], "why": msg})
             continue
@@ -292,7 +292,9 @@ def resolve(m, tools, conflict_id: int, choice: str, apply_similar: bool = False
             m.db.execute("UPDATE files SET sha256_written=? WHERE id=?", (meta.sha256_file(f["current_path"]), f["id"]))
         except OSError:
             pass
-        if c["field"] == "date":
+        if value.get("none") or c["field"] == "place":
+            pass
+        elif c["field"] == "date":
             m.db.execute("UPDATE files SET date_taken=?, date_source='review', undated=0, updated_at=? WHERE id=?",
                          (value["date"], m.now(), f["id"]))
         else:
@@ -317,8 +319,15 @@ def write_choice(tools, f, field: str, value: dict) -> tuple[bool, str]:
     raw = meta.is_raw(path)
     if field == "date":
         tags = meta.date_tags(value["date"], value.get("offset"), raw)
+    elif field == "place":  # an image-based guess: a place keyword, never GPS (#130)
+        tags = {}
     else:
         tags = meta.gps_tags(float(value["lat"]), float(value["lon"]), raw)
+    words = list(value.get("keywords") or [])
+    if words:  # location/estimated, Places/<place>, location/possible ... (#130)
+        tags.update({"XMP-dc:Subject-": words, "XMP-dc:Subject+": words})
+        if not raw:
+            tags.update({"IPTC:Keywords-": words, "IPTC:Keywords+": words})
     try:
         return meta.safe_write(tools, path, tags, ident=f["pipeline_id"])
     except OSError as exc:
@@ -326,6 +335,8 @@ def write_choice(tools, f, field: str, value: dict) -> tuple[bool, str]:
 
 
 def describe(c: dict) -> str:
+    if c.get("note"):
+        return c["note"]
     if "date" in c:
         return c["date"] + (c.get("offset") or "")
     return f"{c['lat']:.6f}, {c['lon']:.6f}"
