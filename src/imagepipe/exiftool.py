@@ -11,6 +11,7 @@ READ_ARGS = ("-j", "-fast2")
 # Formats whose metadata can sit after the image data (e.g. a GIF with a comment or several frames keeps its XMP
 # after them): -fast2 stops reading before it, so these are always read in full.
 FULL_READ_EXT = {"gif", "png", "apng", "webp"}
+ERR_MARK = "{ipdone}"
 
 
 def available(exe: str = "exiftool") -> bool:
@@ -32,11 +33,14 @@ class ExifTool:
             [exe, "-stay_open", "True", "-@", "-", "-common_args", *common, "-charset", "filename=utf8"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
+        self.last_err = ""  # exiftool's own error/warning lines from the last command (#133)
 
     def _execute(self, args: list[str]) -> bytes:
-        self.proc.stdin.write(("\n".join(args + ["-execute"]) + "\n").encode("utf-8", "surrogateescape"))
+        # -echo4 prints a marker on stderr once the command is done, so its error lines can be read too (#133)
+        cmd = args + ["-echo4", ERR_MARK, "-execute"]
+        self.proc.stdin.write(("\n".join(cmd) + "\n").encode("utf-8", "surrogateescape"))
         self.proc.stdin.flush()
         out = bytearray()
         while True:
@@ -46,6 +50,15 @@ class ExifTool:
             if line.strip() == b"{ready}":
                 break
             out += line
+        err = bytearray()
+        while True:
+            line = self.proc.stderr.readline()
+            if not line:
+                raise RuntimeError("exiftool exited unexpectedly")
+            if line.strip() == ERR_MARK.encode():
+                break
+            err += line
+        self.last_err = " ".join(err.decode("utf-8", "replace").split())
         return bytes(out)
 
     def read(self, path: str, tags: tuple[str, ...] = TAGS) -> dict:
@@ -79,6 +92,8 @@ class ExifTool:
             args.append(f"-{tag}={value}")
         args.append(path)
         out = self._execute(args).decode("utf-8", "replace").strip()
+        if self.last_err:
+            out = self.last_err + " " + out
         ok = "1 image files updated" in out or "1 files updated" in out
         return ok, " ".join(out.split())[:300]
 

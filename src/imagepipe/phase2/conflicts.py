@@ -277,14 +277,19 @@ def resolve(m, tools, conflict_id: int, choice: str, apply_similar: bool = False
     if apply_similar:
         todo += m.db.execute("SELECT * FROM conflicts WHERE status='pending' AND signature=? AND id != ? ORDER BY id",
                              (first["signature"], first["id"])).fetchall()
-    resolved, failed, skipped = 0, [], 0
+    resolved, failed, skipped, notes = 0, [], 0, []
     for c in todo:
         value = _pick(c, choice)
         if value is None:  # e.g. "recommended" where a similar conflict has no recommendation
             skipped += 1
             continue
         f = m.db.execute("SELECT * FROM files WHERE id=?", (c["file_id"],)).fetchone()
-        ok, msg = (True, "nothing written") if value.get("none") else write_choice(tools, f, c["field"], value)
+        if value.get("none"):
+            ok, msg = True, "nothing written"
+        elif already_there(tools, f, c["field"], value):  # e.g. Recommended = the kept copy's own date (#133)
+            ok, msg = True, "already in the file - nothing written"
+        else:
+            ok, msg = write_choice(tools, f, c["field"], value)
         if not ok:
             failed.append({"id": c["id"], "path": f["current_path"], "why": msg})
             continue
@@ -302,6 +307,7 @@ def resolve(m, tools, conflict_id: int, choice: str, apply_similar: bool = False
                          (value["lat"], value["lon"], m.now(), f["id"]))
         m.db.execute("UPDATE conflicts SET status='resolved', chosen=?, resolved_at=? WHERE id=?",
                      (json.dumps(value), m.now(), c["id"]))
+        notes.append(msg)
         left = m.db.execute("SELECT COUNT(*) FROM conflicts WHERE file_id=? AND status='pending'",
                             (f["id"],)).fetchone()[0]
         if left == 0 and f["status"] == "pending-conflict":
@@ -309,7 +315,28 @@ def resolve(m, tools, conflict_id: int, choice: str, apply_similar: bool = False
         m.event(None, f["id"], "conflicts", f"resolved-{c['field']}", json.dumps(value))
         m.db.commit()
         resolved += 1
-    return {"ok": not failed, "resolved": resolved, "failed": failed, "skipped": skipped}
+    out = {"ok": not failed, "resolved": resolved, "failed": failed, "skipped": skipped}
+    if len(todo) == 1 and resolved == 1:
+        out["message"] = notes[0] if notes[0].startswith(("already", "nothing", "EXIF rebuilt")) else "done"
+    return out
+
+
+def already_there(tools, f, field: str, value: dict) -> bool:
+    """Does the file already hold the chosen date/location, with no keywords to add? Then there's nothing to write.
+    RAW files are left to write_choice (their values live in the .xmp sidecar)."""
+    path = f["current_path"]
+    if not path or value.get("keywords") or field not in ("date", "gps") or meta.is_raw(path):
+        return False
+    try:
+        md = meta.read_meta(tools.r, path)
+    except (OSError, RuntimeError):
+        return False
+    if not md:
+        return False
+    if field == "date":
+        return md.get("date") == value.get("date") and (value.get("offset") or None) in (None, md.get("offset"))
+    gps = md.get("gps")
+    return bool(gps) and abs(gps[0] - float(value["lat"])) < 1e-6 and abs(gps[1] - float(value["lon"])) < 1e-6
 
 
 def write_choice(tools, f, field: str, value: dict) -> tuple[bool, str]:

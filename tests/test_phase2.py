@@ -455,3 +455,71 @@ def test_seed_write_failures_from_older_runs(tmp_path, monkeypatch):
     c = m.db.execute("SELECT * FROM conflicts").fetchone()
     assert c["field"] == "write" and c["signature"] == "write|gif|readback"
     m.close()
+
+
+def bad_profile_ifd_jpeg(path: Path) -> None:
+    """A JPEG whose EXIF has a ProfileIFD pointer to nowhere: exiftool says "Can't read ProfileIFD data" (#133)."""
+    ex = Image.Exif()
+    ex[0x0110] = "Cam"
+    ex[0xC6F5] = 999999
+    Image.new("RGB", (64, 48), "red").save(path, exif=ex.tobytes())
+
+
+def test_exiftool_error_lines_reach_the_message(tmp_path):
+    p = tmp_path / "bad.jpg"
+    bad_profile_ifd_jpeg(p)
+    tools = meta.Tools()
+    try:
+        ok, msg = tools.w.write(str(p), {"EXIF:DateTimeOriginal": "2016:10:03 12:00:00"})
+        assert not ok and "Can't read ProfileIFD data" in msg
+        out = meta._run(tools.w, ["-m", "-overwrite_original", "-EXIF:DateTimeOriginal=2016:10:03 12:00:00", str(p)])
+        assert out.startswith("Error: Can't read ProfileIFD data")
+        assert tools.r.read(str(p)).get("Model") == "Cam"  # readers still work after the error
+    finally:
+        tools.close()
+
+
+def test_damaged_exif_rebuilt_on_the_copy(tmp_path):
+    p = tmp_path / "bad.jpg"
+    bad_profile_ifd_jpeg(p)
+    exif_set(p, "-m", "-XMP-dc:Identifier=IPTEST", "-XMP-dc:Subject=Beach")  # XMP alone still writes (phase 2 ID)
+    before = p.read_bytes()
+    tools = meta.Tools()
+    try:
+        ok, msg = meta.safe_write(tools, p, meta.date_tags("2016:10:03 12:00:00", "+10:00", False), ident="IPTEST")
+        assert ok and msg.startswith("EXIF rebuilt"), msg
+        md = meta.read_meta(tools.r, p)
+        assert md["date"] == "2016:10:03 12:00:00" and md["offset"] == "+10:00" and md["model"] == "Cam"
+        assert md["identifier"] == "IPTEST" and md["keywords"] == ["Beach"]  # kept through the rebuild
+        assert not list(tmp_path.glob(".ipw-*"))
+        # a file that can't be rebuilt (not a picture at all) is left exactly as it was
+        q = tmp_path / "notjpeg.jpg"
+        q.write_bytes(b"not a picture" * 10)
+        ok, msg = meta.safe_write(tools, q, meta.date_tags("2016:10:03 12:00:00", None, False))
+        assert not ok and q.read_bytes() == b"not a picture" * 10
+    finally:
+        tools.close()
+    assert before != p.read_bytes()
+
+
+def test_choice_already_in_file_writes_nothing(tmp_path, monkeypatch):
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    images = stack / "sorted" / "images" / "holiday"
+    images.mkdir(parents=True)
+    (images / "d.jpg").write_bytes(jpeg(color=(90, 90, 90), date="2020:01:05 14:00:00"))
+    (images / "d.jpg.json").write_text(json.dumps({"title": "d.jpg", "photoTakenTime": {"timestamp": "1578196800"}}))
+    run_phase2(cfg)
+    m = Manifest(cfg.manifest, cfg.tz)
+    d = m.db.execute("SELECT * FROM files WHERE status='pending-conflict'").fetchone()
+    con = m.db.execute("SELECT * FROM conflicts WHERE file_id=?", (d["id"],)).fetchone()
+    before = Path(d["current_path"]).stat().st_mtime_ns, Path(d["current_path"]).read_bytes()
+    tools = meta.Tools()
+    try:
+        out = cf.resolve(m, tools, con["id"], "exif")  # the photo's own date: nothing to write
+        assert out["resolved"] == 1 and out["message"] == "already in the file - nothing written"
+        assert (Path(d["current_path"]).stat().st_mtime_ns, Path(d["current_path"]).read_bytes()) == before
+        row = m.db.execute("SELECT * FROM files WHERE id=?", (d["id"],)).fetchone()
+        assert row["status"] == "processed" and row["date_taken"] == "2020:01:05 14:00:00"
+    finally:
+        tools.close()
+        m.close()

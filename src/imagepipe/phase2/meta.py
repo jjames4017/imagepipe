@@ -298,7 +298,22 @@ def gps_tags(lat: float, lon: float, raw: bool) -> dict:
 
 
 def _run(et: ExifTool, args: list[str]) -> str:
-    return " ".join(et._execute(args).decode("utf-8", "replace").split())
+    """exiftool's output, its own error lines first (so a short report message still shows them)."""
+    out = " ".join(et._execute(args).decode("utf-8", "replace").split())
+    return f"{et.last_err} {out}".strip() if et.last_err else out
+
+
+# exiftool can't rewrite an EXIF block it can't read (e.g. "Can't read ProfileIFD data"); -m doesn't help.
+WRITE_ERRORS = "weren't updated due to errors"
+REBUILD_EXT = {".jpg", ".jpeg", ".jpe", ".tif", ".tiff"}
+
+
+def rebuild_exif(et: ExifTool, path: Path) -> tuple[bool, str]:
+    """Rebuild a file's metadata from every tag exiftool can read, dropping only the damaged blocks (exiftool FAQ 20).
+    Only ever run on a temporary copy. Returns (ok, exiftool's output)."""
+    out = _run(et, ["-m", "-overwrite_original", "-P", "-all=", "-tagsfromfile", "@", "-all:all", "-unsafe",
+                    "-icc_profile", str(path)])
+    return ("1 image files updated" in out or "1 files updated" in out), out
 
 
 class Tools:
@@ -344,6 +359,12 @@ def safe_write(tools: Tools, path: Path, values: dict, ident: str | None = None,
         shutil.copy2(target, tmp)
         args = ["-m", "-overwrite_original", "-P", *tag_args(values), str(tmp)]
         out = _run(et, args) if values else "1 image files updated"
+        rebuilt = False
+        if WRITE_ERRORS in out and not in_sidecar and target.suffix.lower() in REBUILD_EXT:
+            ok, rb = rebuild_exif(et, tmp)  # damaged EXIF: rebuild it on the copy, then write again (#133)
+            if not ok:
+                return False, f"exiftool: {out[:200]}; rebuilding the EXIF failed too: {rb[:150]}"
+            out, rebuilt = _run(et, args), True
         if "1 image files updated" not in out and "1 files updated" not in out:
             return False, f"exiftool: {out[:300]}"
         if regions_json:
@@ -362,7 +383,7 @@ def safe_write(tools: Tools, path: Path, values: dict, ident: str | None = None,
                 return False, "the ID didn't read back from the written copy"
         os.replace(tmp, target)
         tmp = None
-        return True, out[:200]
+        return True, ("EXIF rebuilt (damaged block dropped); " if rebuilt else "") + out[:200]
     finally:
         if tmp is not None and tmp.exists():
             tmp.unlink()
