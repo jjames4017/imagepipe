@@ -44,3 +44,19 @@ screenshot card moves A).
 
 **What to do**: change one of the cards named (the message gives their card
 numbers, shown at the top right of each card), then process again.
+
+## A date or location card fails with "Can't read ProfileIFD data"
+
+**What you see**: in the Process batch report, *exiftool: Error: Can't read
+ProfileIFD data ... 1 files weren't updated due to errors* (before 0.10.1 only
+the second half showed).
+
+**Why**: part of the photo's EXIF is damaged, so exiftool can't rewrite the EXIF.
+
+**What happens now (0.10.1)**: ImagePipe rebuilds the EXIF on its temporary copy
+from every tag exiftool can still read (only the damaged block is dropped), writes
+the chosen value and checks the copy before it replaces the photo. The report then
+says *EXIF rebuilt (damaged block dropped)*. If the rebuild fails too, the photo is
+left untouched and the card keeps its choice. A choice that is already in the photo
+(for example **Recommended** = the kept copy's own date) closes the card without
+writing anything: *already in the file - nothing written*.

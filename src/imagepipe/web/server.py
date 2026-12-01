@@ -932,6 +932,15 @@ def _merge_cards_once(config_path: Path) -> None:
         m = Manifest(cfg.manifest, cfg.tz)
         try:
             tables = {r[0] for r in m.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "conflicts" in tables:
+                from imagepipe.manifest import ensure_choice_columns
+                from imagepipe.phase2 import conflicts as cf
+
+                ensure_choice_columns(m.db)
+                st = cf.merge_waiting_cards(m)
+                if st["merged"] or st["cleared"]:
+                    print(f"Conflict cards: {st['merged']} merged into the card for the same photo, {st['cleared']} "
+                          "card(s) with differing choices cleared to choose again", file=sys.stderr, flush=True)
             if "reviews" in tables:
                 p3_schema(m.db)
                 st = merge_shared(m.db, m.now())

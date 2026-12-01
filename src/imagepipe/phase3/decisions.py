@@ -334,12 +334,14 @@ class NotReady(ValueError):
 
 def process(cfg, scope: str, batch: str = "", field: str = "") -> dict:
     _check_scope(scope)
-    if scope == "reviews":
-        m = _open(cfg)
-        try:
+    m = _open(cfg)
+    try:
+        if scope == "reviews":
             merge_shared(m.db, m.now())
-        finally:
-            m.close()
+        else:
+            cf.merge_waiting_cards(m)  # one merge card per photo (#132)
+    finally:
+        m.close()
     st = status(cfg, scope, batch, field)
     what = f"batch {batch}" if batch else "every batch"
     if not st["total"]:
