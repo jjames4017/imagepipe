@@ -608,6 +608,12 @@ class Phase3(Phase2):
     def review(self, kind: str, r, proposal: str, detail: dict, auto: bool, other=None) -> None:
         from imagepipe.phase3.recheck import review_rules
 
+        if kind in ("duplicate", "crop") and other is not None and not self.dry and self.m.db.execute(
+                "SELECT 1 FROM reviews WHERE status='pending' AND kind IN ('duplicate', 'crop') AND "
+                "((file_id=? AND other_id=?) OR (file_id=? AND other_id=?))",
+                (r["id"], other["id"], other["id"], r["id"])).fetchone():
+            return  # one card per photo pair (#129): this pair already waits on a card
+
         self.m.db.execute("INSERT INTO reviews (kind, file_id, other_id, proposal, detail, auto, dry, status, batch, "
                           "created_at, rules) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                           (kind, r["id"], other["id"] if other is not None else None, proposal, json.dumps(detail),
@@ -837,6 +843,9 @@ class Phase3(Phase2):
                     self.m.db.execute("INSERT INTO p3_batches (name, status, done_at) VALUES (?, 'done', ?) "
                                       "ON CONFLICT(name) DO UPDATE SET status='done', done_at=excluded.done_at",
                                       (b, self.m.now()))
+                    from imagepipe.phase3.decisions import merge_shared
+
+                    merge_shared(self.m.db, self.m.now())  # one card per photo (#129)
                 self.m.db.commit()
                 eta.batch_done(sizes[b], b)
         except KeyboardInterrupt:
@@ -885,6 +894,16 @@ def review_where(which: str, batch: str = "", undecided: bool = False) -> tuple[
 
 
 GROUP_MIN = 3  # duplicate/crop cards linking this many photos or more are shown as one group card (#108)
+FIRST_KINDS = ("classify", "album")  # decided before a duplicate/crop card on the same photo is shown (#129)
+
+
+def hidden_cards(db) -> set[int]:
+    """Duplicate/crop cards waiting behind a Not a photo? or Album page? card on one of their photos (#129, option
+    a): shown once that card is processed - or closed by then if the photo was moved or split."""
+    rows = db.execute("SELECT r.id FROM reviews r WHERE r.status='pending' AND r.kind IN ('duplicate', 'crop') AND "
+                      "EXISTS (SELECT 1 FROM reviews o WHERE o.status='pending' AND o.kind IN ('classify', 'album') "
+                      "AND o.file_id IN (r.file_id, r.other_id))").fetchall()
+    return {r[0] for r in rows}
 
 
 def meta_agree(a: dict, b: dict) -> tuple[bool, str]:
@@ -957,6 +976,8 @@ def review_items(db, which: str = "pending", batch: str = "", undecided: bool = 
     which are one group entry where the first of them stands (#108). undecided: only entries still to choose."""
     where, params = review_where(which, batch)
     rows = db.execute(f"SELECT * FROM reviews WHERE {where} ORDER BY kind, id", params).fetchall()
+    if which == "pending":
+        rows = [r for r in rows if r["id"] not in hidden_cards(db)]
     groups = link_groups(rows) if which == "pending" else []
     first = {g[0]["id"]: g for g in groups}
     member = {c["id"] for g in groups for c in g}
@@ -993,6 +1014,7 @@ def list_reviews(cfg, which: str = "pending", limit: int = 200, offset: int = 0,
                 chosen = json.loads(keeps.pop()) if len(keeps) == 1 and all(c["choice"] == "group" for c in cards) \
                     else None
                 out.append({"type": "group", "id": cards[0]["id"], "kind": "group", "batch": cards[0]["batch"],
+                            "note": next((c["note"] for c in cards if c["note"]), None),
                             "status": "pending", "dry": False, "cards": [c["id"] for c in cards],
                             "kinds": sorted({c["kind"] for c in cards}),
                             "photos": [_file(m.db, f) for f in group_photos(cards)],

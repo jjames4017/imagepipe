@@ -449,6 +449,31 @@ def cmd_phase3_process(cfg, args) -> int:
     return 0 if res["status"] == "finished" else 130
 
 
+def cmd_phase4_run(cfg, args) -> int:
+    from imagepipe.phase4.run import run_phase4
+
+    if cfg.triage is not None:
+        _triage_cfg(cfg)
+    count = None if args.all else (args.count or 1)
+    name = "ImagePipe phase 4 (dry run)" if args.dry_run else "ImagePipe phase 4"
+    try:
+        res = run_phase4(cfg, dry_run=args.dry_run, batch=args.batch, count=None if args.batch else count)
+    except Exception as exc:
+        log.exception("Phase 4 failed")
+        notify.send(cfg.notify, "error", f"{name} failed", repr(exc), "failure")
+        raise
+    body = f"{len(res['batches'])} batch(es): " + (", ".join(f"{v:,} {k}" for k, v in sorted(res["stats"].items()))
+                                                     or "nothing to do")
+    notify.send(cfg.notify, "finished", f"{name} {res['status']}", body, "success")
+    return 0 if res["status"] == "finished" else 130
+
+
+def cmd_phase4_geotest(cfg, args) -> int:
+    from imagepipe.phase4.run import run_geotest
+
+    return 0 if run_geotest(cfg, args.count)["status"] == "finished" else 130
+
+
 def cmd_phase3_recheck(cfg, args) -> int:
     from imagepipe.phase3.recheck import run_recheck
 
@@ -728,6 +753,18 @@ def build_parser() -> argparse.ArgumentParser:
     p3f2.set_defaults(func=cmd_phase3_replace_faces)
     p3s = p3sub.add_parser("status", help="batches done, reviews waiting")
     p3s.set_defaults(func=cmd_phase3_status)
+
+    p4 = sub.add_parser("phase4", help="stage 7 dates and stage 8 location (#130)")
+    p4sub = p4.add_subparsers(dest="p4cmd", required=True)
+    p4r = p4sub.add_parser("run", help="dates, then location, for batches phase 3 has finished")
+    p4r.add_argument("--dry-run", action="store_true", help="write nothing; report what would happen")
+    p4r.add_argument("--batch", help="one batch by name")
+    p4r.add_argument("--count", type=int, help="this many batches (default 1)")
+    p4r.add_argument("--all", action="store_true", help="every batch waiting")
+    p4r.set_defaults(func=cmd_phase4_run)
+    p4g = p4sub.add_parser("geotest", help="test GeoCLIP on scans with a known place vs camera photos with GPS")
+    p4g.add_argument("--count", type=int, default=200, help="photos per group (default 200)")
+    p4g.set_defaults(func=cmd_phase4_geotest)
 
     ssc = sub.add_parser("scansplitter-cleanup", help="delete finished ImagePipe projects from ScanSplitter; pages "
                          "of projects deleted before they finished go back to the Review tab (#125)")

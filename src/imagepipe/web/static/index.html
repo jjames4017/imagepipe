@@ -219,6 +219,20 @@
           <button class="b danger" data-job="ss-cleanup">ScanSplitter clean-up</button><span class="hi" title="Deletes ImagePipe's own ScanSplitter projects (album pages, Check PDFs) once finished: every page approved, every page fetched back into ImagePipe, none in error, and the wait in Settings > External tools > ScanSplitter passed since the last fetch. Only the ScanSplitter project goes - photos and records stay. Projects deleted in ScanSplitter before they finished: their pages not fetched yet go back to the Review tab. Runs by itself after Fetch split photos and Check PDFs when Delete finished ImagePipe projects is ticked. The dry run changes nothing and writes a report (Reports tab).">?</span></div>
       </div>
       <div class="card">
+        <h2>Step 6 - Phase 4</h2>
+        <p class="sub">Stage 7 dates and stage 8 location, for batches phase 3 has finished. Dates come from the best source
+          (set by hand, camera EXIF, Takeout, XMP sidecar, file name, then folder/album as a guess) - never the file's
+          modified time; wrong and future dates are removed. Photos without GPS get the location of same-camera photos
+          before and after; anything less certain, and GeoCLIP / Ollama place guesses, go to the Conflicts tab. Run the
+          dry run first (report on the Reports tab).</p>
+        <div class="row"><span class="muted">Batch</span><input type="text" id="p4-batch" placeholder="next waiting" style="width:150px;min-width:150px">
+          <span class="muted">Number of batches</span><input type="text" id="p4-count" placeholder="1" style="width:90px;min-width:90px">
+          <span class="muted">(a number, or <b>all</b>)</span></div>
+        <div class="row"><button class="b" data-job="phase4-dry">Phase 4 (dry run)</button>
+          <button class="b danger" data-job="phase4-run">Phase 4 - writes into the photos</button></div>
+        <div class="row"><button class="b" data-job="phase4-geotest">GeoCLIP test</button><span class="hi" title="Runs GeoCLIP on about 200 scans whose place is known from a keyword, caption, album or folder name, and on about 200 camera photos with real GPS, and reports how often it is right within 25 km, 200 km and at country level for each confidence band (Reports tab). Changes nothing. Decides whether Settings > Phase 4 > Also guess places for scans should be on. Needs the imagepipe-ml image with GeoCLIP.">?</span></div>
+      </div>
+      <div class="card">
         <h2>Notifications</h2>
         <div class="row"><button class="b" data-job="notify-test">Send test notification</button></div>
       </div>
@@ -316,7 +330,7 @@
         <b>Process batch</b>, which checks every conflict in the batch has a choice first. The photo waits as pending
         meanwhile. A location recommendation is only ever a suggestion.</p>
       <div class="row">
-        <select id="cf-field"><option value="">everything</option><option value="date">dates</option><option value="gps">locations</option><option value="write">write failed</option></select>
+        <select id="cf-field"><option value="">everything</option><option value="date">dates</option><option value="gps">locations</option><option value="place">place guesses</option><option value="write">write failed</option></select>
         <select id="cf-status"><option value="pending">waiting</option><option value="resolved">resolved</option></select>
         <select id="cf-batch"><option value="">all batches</option></select>
         <label class="inline"><input type="checkbox" id="cf-undecided"> undecided only</label>
@@ -465,6 +479,8 @@ $$("[data-job]").forEach(b => b.onclick = async () => {
   if (kind === "catalogue") options.retry_errors = $("#c-retry").checked;
   if (kind.startsWith("phase2")) options.batch = $("#p2-batch").value;
   if (kind.startsWith("phase3")) { options.batch = $("#p3-batch").value.trim(); options.count = $("#p3-count").value.trim(); }
+  if (kind === "phase4-dry" || kind === "phase4-run") { options.batch = $("#p4-batch").value.trim(); options.count = $("#p4-count").value.trim(); }
+  if (kind === "phase4-run" && !confirm("Run phase 4 (writes into the photos)?\n\nDates and locations are WRITTEN into the photos: dates from the best source, wrong and future dates removed, GPS from same-camera photos before and after. Disagreements and place guesses go to the Conflicts tab.")) return;
   if (kind === "phase3-run" && !confirm("Run phase 3 (moves files)?\n\nSure calls are applied: screenshots, memes and " +
       "documents move out, similar duplicates are merged into the better copy and moved to excluded/08-size-dup, small " +
       "photos with no bigger copy to 09-small-no-match, RAW files to raw-processed after a working copy is made. " +
@@ -706,10 +722,8 @@ async function processBatch(scope, prefix, kind, field) {
   if (!st.total) return showMsg($(`#${prefix}-msg`), `Nothing waiting for ${what}.`, true);
   if (st.undecided) return showHtml($(`#${prefix}-msg`), `${st.undecided.toLocaleString()} of ${st.total.toLocaleString()} ` +
     `card(s) in ${esc(what)} have no choice yet - nothing was done. Pages to look at: ` + pageLinks(prefix, st.undecided_pages), false);
-  if (st.clashes.length) return showHtml($(`#${prefix}-msg`), "These choices clash - change one of each, then process again: " +
-    st.clashes.map(c => `${esc(c.pipeline_id || c.file_id)} (${esc(c.why)}: ` + c.cards.map((n, i) => c.pages && c.pages[i] ?
-      `card ${n} <a data-goto="${prefix}" data-page="${c.pages[i]}">page ${c.pages[i]}</a>` : `card ${n}`).join(", ") + ")").join("; "), false);
-  if (!confirm(`Process ${st.total.toLocaleString()} choice(s) for ${what}?\n\n` + (scope === "reviews" ?
+  const clash = st.clashes.length ? `\n\n${st.clashes.length} photo(s) have clashing choices: those cards are put back here to choose again (with a note), and everything else is done.` : "";
+  if (!confirm(`Process ${st.total.toLocaleString()} choice(s) for ${what}?${clash}\n\n` + (scope === "reviews" ?
       "Photos MOVE as chosen, duplicates are merged into the kept copy, and album pages chosen for ScanSplitter are sent there." :
       "Chosen dates and locations are WRITTEN into the photos, and write failures are acted on (files may MOVE)."))) return;
   try { await api("/api/job/start", {kind, options: {batch, field: field || ""}}); lineCount = 0; $("#log").textContent = "";
@@ -782,7 +796,8 @@ async function loadConflicts(off) {
     const pending = c.status === "pending";
     const write = c.field === "write";
     const help = x => write ? `${x.source}: ${x.note || ""} - done when the batch is processed.` :
-      `Writes ${valText(x)} into the kept photo (${c.field === "date" ? "its date taken" : "its location"}) when the batch is processed.`;
+      (x.none ? "Nothing is written: the photo stays without a location." :
+      `Writes ${valText(x)} into the kept photo (${c.field === "date" ? "its date taken" : c.field === "place" ? "as a place keyword, not GPS" : "its location"}${x.keywords && x.keywords.length ? ", tagged " + x.keywords.join(", ") : ""}) when the batch is processed.`);
     const btn = (key, x) => pending ? `<button class="b${chosen === key ? " chosen" : ""}" data-pick="${c.id}" data-key="${esc(key)}">${write ? "Do this" : "Use this"}</button>${HELP(help(x))}` : "";
     const notsame = pending && c.notsame ? `<tr class="recrow"><td><b>Not the same photo</b><div class="muted">these are different photos</div></td>
       <td>The other photo comes back from 08-size-dup as a photo of its own; what it added to this one is taken off.</td>
@@ -988,6 +1003,7 @@ function renderGroup(it) {
     <div class="thumbs">${figs}</div>
     <div class="row" style="margin:6px 0"><button class="b${all ? " chosen" : ""}" data-keepall="${it.id}">Keep all</button>${HELP("They are all different photos (for example a burst): every picture stays and carries on to the library, nothing is merged, and they are recorded as different photos - never matched as duplicates again. Click again to clear.")}
       ${dupToSel(it, it.photos)}</div>
+    ${it.note ? `<div class="muted">${esc(it.note)}</div>` : ""}
     <div>Pick the photo(s) to keep: every other one is merged into the recommended kept photo (or the first kept one) and moves to the place picked above (08-size-dup unless you change it).
       ${HELP("These cards all share photos, so they are decided together: one choice for the whole group, no clashes. Keep this one / Move this one switches one picture; Keep only this one keeps it and moves all the others. At least one picture is always kept. Nothing moves until Process batch.")}</div>
     <div class="muted">${pairs}</div></div>`;

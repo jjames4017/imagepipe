@@ -55,7 +55,8 @@ class FakeServers:
             def do_GET(self):
                 if self.path == "/health":
                     return self.send({"ok": True, "model": "fake-siglip", "device": "cuda",
-                                      "gpu": {"name": "Fake GPU", "total_mb": 16000, "free_mb": 12000}, "dim": 256})
+                                      "gpu": {"name": "Fake GPU", "total_mb": 16000, "free_mb": 12000}, "dim": 256,
+                                      "geo": True})
                 if self.path == "/api/tags":
                     return self.send({"models": [{"name": "fake-vl"}]})
                 self.send({}, 404)
@@ -75,6 +76,10 @@ class FakeServers:
                         logits.append([8.0 if c == kind else 0.0 for c, _t in ft.LABELS] +
                                       [album] * len(ft.ALBUM_LABELS))
                     return self.send({"embeddings": embs, "logits": logits})
+                if self.path == "/geo":  # GeoCLIP (phase 4): somewhere near Rotorua, NZ
+                    fake.calls["geo"] = fake.calls.get("geo", 0) + 1
+                    return self.send({"guesses": [{"lat": -38.137, "lon": 176.251, "confidence": 72.0, "top": []}
+                                                  for _ in data["images"]]})
                 if self.path == "/api/generate" and "bbox_2d" in data.get("prompt", ""):  # photo boxes (#109)
                     fake.calls["boxes"] = fake.calls.get("boxes", 0) + 1
                     return self.send({"response": json.dumps({"photos": [
@@ -242,13 +247,22 @@ def test_ml_server_handler():
         def embed(self, images, labels):
             return [[1.0, 0.0, 0.0] for _ in images], [[0.5] * len(labels) for _ in images] if labels else None
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(Stub()))
+    class Geo:  # GeoCLIP stand-in (phase 4)
+        available = True
+
+        def guess(self, images):
+            return [{"lat": 1.0, "lon": 2.0, "confidence": 55.0, "top": []} for _ in images]
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(Stub(), Geo()))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         ml = ft.ML(f"http://127.0.0.1:{srv.server_address[1]}")
-        assert ml.health()["model"] == "stub"
+        assert ml.health()["model"] == "stub" and ml.health()["geo"] is True
         embs, logits = ml.embed([ft.jpeg_b64(picture(1, size=(64, 48)))])
         assert embs == [[1.0, 0.0, 0.0]] and len(logits[0]) == len(ft.LABELS) + len(ft.ALBUM_LABELS)
+        assert ml.geo([ft.jpeg_b64(picture(1, size=(64, 48)))]) == [{"lat": 1.0, "lon": 2.0, "confidence": 55.0,
+                                                                      "top": []}]
+        assert mod._km((0, 0), (0, 1)) == pytest.approx(111.2, abs=0.2)
     finally:
         srv.shutdown()
 
@@ -703,21 +717,19 @@ def test_group_card_corrupt_and_closing_stale_cards(tmp_path, monkeypatch):
         a = _add_review(m, "duplicate", f0, f1)            # f0 -> f1
         b = _add_review(m, "crop", f1, f2)                 # f1 -> f2: with a, a group of 3 photos
         c = _add_review(m, "classify", f3, proposal="06-screenshot")
-        d = _add_review(m, "classify", f0, proposal="06-screenshot")    # keep it - but the group moves f0
         e = _add_review(m, "duplicate", f4, f5)                          # a pair: stays an ordinary card
         m.close()
         listing = list_reviews(cfg, "pending")
         kinds = [(i["type"], i["kind"]) for i in listing["items"]]
-        assert ("group", "group") in kinds and listing["total"] == 4      # group + c + d + e
+        assert ("group", "group") in kinds and listing["total"] == 3      # group + c + e
         grp = next(i for i in listing["items"] if i["type"] == "group")
         assert sorted(grp["cards"]) == sorted([a, b]) and len(grp["photos"]) == 3 and grp["recommended"] == f2
         with pytest.raises(ValueError, match="kept photo"):
             decisions.save(cfg, "reviews", [{"group": grp["cards"], "keep": [f3]}])
         decisions.save(cfg, "reviews", [{"group": grp["cards"], "keep": [f2]},
-                                        {"id": c, "choice": "corrupt"}, {"id": d, "choice": "reject"},
-                                        {"id": e, "choice": "swap"}])
+                                        {"id": c, "choice": "corrupt"}, {"id": e, "choice": "swap"}])
         st = decisions.status(cfg, "reviews", "2015-06")
-        assert (st["total"], st["undecided"], st["clashes"]) == (4, 0, [])    # the group isn't a clash with itself
+        assert (st["total"], st["undecided"], st["clashes"]) == (3, 0, [])    # the group isn't a clash with itself
         # a card whose keeper is gone before processing can never be done: closed with the reason
         m = Manifest(cfg.manifest, cfg.tz)
         m.db.execute("UPDATE files SET status='excluded' WHERE id=?", (f4,))
@@ -730,7 +742,6 @@ def test_group_card_corrupt_and_closing_stale_cards(tmp_path, monkeypatch):
         files = {r[0]: (r[1], r[2], r[3]) for r in m.db.execute("SELECT id, status, excluded_reason, current_path FROM files")}
         m.close()
         assert st[a][0] == st[b][0] == "grouped" and st[c][0] == "corrupt"
-        assert st[d] == ("rejected", "nothing to do - the photo was already moved by another card")
         assert st[e][0] == "closed" and "already moved" in st[e][1]
         assert files[f0][1].startswith("08-size-dup") and files[f1][1].startswith("08-size-dup")
         assert files[f2][0] in ("processed", "pending-conflict") and files[f3][1].startswith("10-corrupt")
@@ -1267,5 +1278,65 @@ def test_fix_old_boxes_and_place_faces_again(tmp_path, monkeypatch, fake_scanspl
         assert run_replace_faces(cfg)["stats"] == {"photos-unchanged": 2}
         et.close()
         er.close()
+    finally:
+        fake.close()
+
+
+
+@needs_exiftool
+def test_one_card_per_photo(tmp_path, monkeypatch):
+    """#129: the same pair on two cards becomes one card (agreeing choices kept, clashing ones cleared with a
+    note); a duplicate card waits behind a Not a photo? card on the same photo and closes if that photo moves;
+    a clash at Process batch no longer stops the rest."""
+    from imagepipe.phase3 import decisions
+
+    cfg, stack, fake = setup(tmp_path, monkeypatch)
+    try:
+        img = stack / "sorted" / "images" / "o"
+        for n in range(8):
+            save(picture(90 + n), img / f"p{n}.jpg", date=f"2015:06:14 1{n}:00:00")
+        run_phase2(cfg)
+        m = Manifest(cfg.manifest, cfg.tz)
+        f = [r[0] for r in m.db.execute("SELECT id FROM files WHERE status='processed' ORDER BY rel_path")]
+        a1 = _add_review(m, "duplicate", f[0], f[1])
+        a2 = _add_review(m, "crop", f[1], f[0])            # same pair, other way round
+        b1 = _add_review(m, "duplicate", f[2], f[3])
+        b2 = _add_review(m, "duplicate", f[2], f[3])       # same pair again
+        hid = _add_review(m, "duplicate", f[4], f[5])
+        cls = _add_review(m, "classify", f[4], proposal="06-screenshot")
+        m.close()
+        decisions.save(cfg, "reviews", [{"id": a1, "choice": "accept"},   # keep f1
+                                        {"id": a2, "choice": "accept"},   # keep f0 - clashes with a1
+                                        {"id": b2, "choice": "swap"}])    # keep f2 (b1 undecided)
+        m = Manifest(cfg.manifest, cfg.tz)
+        st = decisions.merge_shared(m.db, m.now())
+        rows = {r["id"]: r for r in m.db.execute("SELECT * FROM reviews")}
+        m.close()
+        assert st == {"merged": 2, "cleared": 1}
+        assert rows[a2]["status"] == rows[b2]["status"] == "merged"
+        assert rows[a1]["choice"] is None and "clashed" in rows[a1]["note"]
+        assert rows[b1]["choice"] == "swap"                                 # agreeing choice carried over
+        items = list_reviews(cfg, "pending")["items"]
+        assert {i["id"] for i in items} == {a1, b1, cls}                    # hid waits behind the classify card
+        decisions.save(cfg, "reviews", [{"id": a1, "choice": "swap"}, {"id": cls, "choice": "accept"}])
+        res = decisions.process(cfg, "reviews")
+        assert res["failed"] == 0
+        m = Manifest(cfg.manifest, cfg.tz)
+        assert m.db.execute("SELECT status FROM reviews WHERE id=?", (hid,)).fetchone()[0] == "closed"
+        m.close()
+        # safety net: a clash between kinds that can share a photo no longer stops the batch
+        m = Manifest(cfg.manifest, cfg.tz)
+        c1 = _add_review(m, "small", f[6], proposal="09-small-no-match")
+        c2 = _add_review(m, "duplicate", f[7], f[6])
+        m.close()
+        decisions.save(cfg, "reviews", [{"id": c1, "choice": "accept"},      # moves f6
+                                        {"id": c2, "choice": "accept"}])     # keeps f6 as the better copy
+        res = decisions.process(cfg, "reviews")
+        assert res["put_back"] == 2 and res["done"] == 0
+        m = Manifest(cfg.manifest, cfg.tz)
+        notes = [r[0] for r in m.db.execute("SELECT note FROM reviews WHERE id IN (?, ?) AND status='pending' "
+                                             "AND choice IS NULL", (c1, c2))]
+        m.close()
+        assert len(notes) == 2 and all("clashed" in n for n in notes)
     finally:
         fake.close()
