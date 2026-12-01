@@ -207,6 +207,11 @@ PHASE3 = [
      "help": "If Ollama or imagepipe-ml stops answering during a run (for example while a backup restarts it), phase 3 "
              "waits and tries again every minute for up to this long, with a message to your phone, then carries on. "
              "Still down after that: the run stops cleanly and the next run carries on with the same batch"},
+    {"key": "ollama_box_shrink_mm", "type": "float", "label": "Shrink Ollama's photo boxes by (mm, every side)",
+     "default": 3.0,
+     "help": "Ollama's boxes tend to take in the white border around each print. Every box it finds (album pages and "
+             "Check PDFs) is made this much smaller on every side before it goes to ScanSplitter - worked out from the "
+             "scan's DPI (PDFs: the page size), else assuming an A4-wide page; never below half the box. 0 = as found"},
     {"key": "album_score", "type": "float", "label": "Album pages: also ask about camera photos scoring at least",
      "default": 0.05,
      "help": "Ollama is asked whether a photo is a page holding several photos when it has no camera in its EXIF "

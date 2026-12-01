@@ -259,6 +259,18 @@ the start of every phase 2 run) exports every album page approved in ScanSplitte
 - A page approved with no photos (or deleted in ScanSplitter) stays a photo and
   isn't asked about again. With **Approval: project**, nothing from a project is
   exported until every page in it is approved.
+- **Boxes (0.9.11, #127).** ScanSplitter places a box by its **centre**; 0.9.7-0.9.10
+  sent Ollama's boxes by their top-left corner, so they sat up and to the left of their
+  photos by half their size. Boxes are now placed by the centre and made smaller on
+  every side by **Settings → Phase 3 → Shrink Ollama's photo boxes** (`ollama_box_shrink_mm`,
+  3 mm; from the scan's DPI, else an A4-wide page; never below half size).
+  One-off fixes on the Run tab (dry run first):
+  **Fix boxes in ScanSplitter** (`imagepipe scansplitter-fix-boxes [--dry-run]`) moves
+  the old boxes onto their photos (and shrinks them) on pages **not approved yet** -
+  approved pages are left, so fetch those first; it never moves a box twice.
+  **Place faces again on album photos** (`imagepipe phase3 replace-album-faces
+  [--dry-run]`) works the named faces out again for every split page and writes them
+  into its photos wherever they are now (only faces ImagePipe placed are replaced).
 - A page whose ScanSplitter project was deleted before it was fetched goes back to
   the Review tab as an *Album page?* card with a note, to send again into a new
   project (0.9.10, #125).
@@ -275,6 +287,8 @@ the start of every phase 2 run) exports every album page approved in ScanSplitte
 | `imagepipe phase3 process --scope reviews\|conflicts [--batch NAME] [--field date\|gps\|write]` | Do the saved choices (refused while any card has none) | **Yes** |
 | `imagepipe phase3 fetch-albums` | Export album pages approved in ScanSplitter | **Yes** |
 | `imagepipe phase3 recheck --scope reviews\|conflicts [--dry-run]` | Re-check waiting cards made under older rules (#124) | Closes / updates cards |
+| `imagepipe scansplitter-fix-boxes [--dry-run]` | Move 0.9.7-0.9.10 boxes onto their photos on pages not approved yet (#127) | Changes ScanSplitter boxes |
+| `imagepipe phase3 replace-album-faces [--dry-run]` | Place named faces again on split album photos (#127) | **Yes - writes face regions** |
 | `imagepipe scansplitter-cleanup [--dry-run]` | Delete finished ImagePipe projects from ScanSplitter (#125) | Deletes ScanSplitter projects only |
 | `imagepipe phase2 tidy-excluded-names [--dry-run]` | Rename excluded `<ID>_<ID>.<ext>` files to `<ID>.<ext>` (#110) | **Yes** |
 | `imagepipe phase3 status` | Batches done, reviews waiting | No |

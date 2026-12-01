@@ -95,9 +95,30 @@ def ollama_of(cfg) -> tuple[str, str] | None:
     return (t.ollama.url, t.ollama.model) if t and t.ollama.url and t.ollama.model else None
 
 
-def ollama_boxes(ss: ScanSplitter, ollama: tuple[str, str] | None, pid: str, sid: str, scan: dict) -> dict:
-    """Ask Ollama where the photos on a scan are and put its boxes on the scan in place of ScanSplitter's (#109).
-    Returns {asked, applied, ollama, scansplitter, note}. Without Ollama set up: asked False, nothing changed."""
+def shrink_mm(cfg) -> float:
+    from imagepipe.phase3.config import Phase3Config
+
+    return (cfg.phase3 or Phase3Config()).ollama_box_shrink_mm
+
+
+def image_scale(path) -> tuple[float | None, float | None]:
+    """(DPI, width in pixels) of an image file - for millimetres on its ScanSplitter scan (#127)."""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as im:
+            dpi = im.info.get("dpi")
+            d = float(dpi[0]) if isinstance(dpi, tuple) and dpi and dpi[0] else None
+            return (d if d and d >= 50 else None), float(im.size[0])
+    except (OSError, ValueError, TypeError):
+        return None, None
+
+
+def ollama_boxes(ss: ScanSplitter, ollama: tuple[str, str] | None, pid: str, sid: str, scan: dict,
+                 margin: float = 0.0) -> dict:
+    """Ask Ollama where the photos on a scan are and put its boxes on the scan in place of ScanSplitter's (#109),
+    each made `margin` px smaller on every side (#127). Returns {asked, applied, ollama, scansplitter, note}.
+    Without Ollama set up: asked False, nothing changed."""
     found = len(scan.get("boxes") or [])
     if ollama is None:
         return {"asked": False, "applied": False, "ollama": None, "scansplitter": found, "note": ""}
@@ -125,7 +146,7 @@ def ollama_boxes(ss: ScanSplitter, ollama: tuple[str, str] | None, pid: str, sid
 
     template = (scan.get("boxes") or [None])[0]
     try:
-        ss.set_boxes(pid, sid, boxes_from(boxes, scan, template), scan.get("revision"))
+        ss.set_boxes(pid, sid, boxes_from(boxes, scan, template, margin), scan.get("revision"))
     except ScanSplitterDown:
         raise
     except ScanSplitterError as exc:
@@ -208,7 +229,11 @@ class Albums:
                 scan = done.get(sid) or {}
                 if prog:
                     prog.set_extra(f"Ollama: {Path(f['current_path']).name}")
-                ob = ollama_boxes(self.ss(), self.ollama, pid, sid, scan)
+                from imagepipe.scansplitter import px_per_mm
+
+                dpi, src_w = image_scale(f["current_path"])
+                ob = ollama_boxes(self.ss(), self.ollama, pid, sid, scan,
+                                  shrink_mm(self.p.cfg) * px_per_mm(scan, dpi, src_w))
                 auto = (not ob["asked"]) and self.approval == "auto" and scan.get("boxes") and not scan.get("flags")
                 if auto:
                     self.ss().approve(pid, sid)
@@ -386,45 +411,56 @@ class Albums:
             return None, []
         boxes = scan.get("boxes") or []
         W, H = float(scan.get("width") or 0), float(scan.get("height") or 0)
-        why = None
-        if md.get("orientation") not in (None, 1):
-            why = "the page is marked as rotated"
-        elif len(boxes) != len(photos) or not W or not H:
-            why = "photos and boxes don't line up"
-        elif any(float(b.get(k) or 0) for b in boxes for k in ("rotation", "angle", "rotate")):
-            why = "a photo was turned"
-        sizes = []
-        if why is None:
-            from io import BytesIO
+        return face_plan_for(md, boxes, W, H, photos)
 
-            from PIL import Image
 
-            for (_n, data), b in zip(sorted(photos, key=lambda x: x[0]), boxes):
-                with Image.open(BytesIO(data)) as im:
-                    sizes.append(im.size)
-                bw, bh = float(b.get("width") or 0), float(b.get("height") or 0)
-                if not bw or not bh or abs((im.size[0] / im.size[1]) - (bw / bh)) > 0.08 * (bw / bh):
-                    why = "a photo was turned or cropped differently"
-                    break
-        if why is not None:
-            return None, [f"{len(named)} named face(s) left out: {why}"]
-        out = []
-        for b, (pw, ph) in zip(boxes, sizes):
-            bx, by, bw, bh = (float(b.get(k) or 0) for k in ("x", "y", "width", "height"))
-            mine = []
-            for r in named:
-                a = r["Area"]
-                try:
-                    cx, cy, rw, rh = float(a["X"]) * W, float(a["Y"]) * H, float(a["W"]) * W, float(a["H"]) * H
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if bx <= cx <= bx + bw and by <= cy <= by + bh:
-                    mine.append({**r, "Area": {"X": round((cx - bx) / bw, 6), "Y": round((cy - by) / bh, 6),
-                                               "W": round(min(1.0, rw / bw), 6), "H": round(min(1.0, rh / bh), 6),
-                                               "Unit": "normalized"}})
-            out.append({"AppliedToDimensions": {"W": pw, "H": ph, "Unit": "pixel"}, "RegionList": mine}
-                       if mine else None)
-        return out, []
+def face_plan_for(md: dict, boxes: list, W: float, H: float, photos: list) -> tuple[list | None, list[str]]:
+    """See Albums.face_plan. Boxes are ScanSplitter's: x/y the centre (#127)."""
+    from imagepipe.scansplitter import box_rect
+
+    regions = (md.get("regions") or {}).get("RegionList") or []
+    named = [r for r in regions if isinstance(r, dict) and r.get("Name") and isinstance(r.get("Area"), dict)]
+    if not named:
+        return None, []
+    why = None
+    if md.get("orientation") not in (None, 1):
+        why = "the page is marked as rotated"
+    elif len(boxes) != len(photos) or not W or not H:
+        why = "photos and boxes don't line up"
+    elif any(float(b.get(k) or 0) for b in boxes for k in ("rotation", "angle", "rotate")):
+        why = "a photo was turned"
+    sizes = []
+    if why is None:
+        from io import BytesIO
+
+        from PIL import Image
+
+        for (_n, data), b in zip(sorted(photos, key=lambda x: x[0]), boxes):
+            with Image.open(BytesIO(data)) as im:
+                sizes.append(im.size)
+            bw, bh = float(b.get("width") or 0), float(b.get("height") or 0)
+            if not bw or not bh or abs((im.size[0] / im.size[1]) - (bw / bh)) > 0.08 * (bw / bh):
+                why = "a photo was turned or cropped differently"
+                break
+    if why is not None:
+        return None, [f"{len(named)} named face(s) left out: {why}"]
+    out = []
+    for b, (pw, ph) in zip(boxes, sizes):
+        bx, by, bw, bh = box_rect(b)
+        mine = []
+        for r in named:
+            a = r["Area"]
+            try:
+                cx, cy, rw, rh = float(a["X"]) * W, float(a["Y"]) * H, float(a["W"]) * W, float(a["H"]) * H
+            except (KeyError, TypeError, ValueError):
+                continue
+            if bx <= cx <= bx + bw and by <= cy <= by + bh:
+                mine.append({**r, "Area": {"X": round((cx - bx) / bw, 6), "Y": round((cy - by) / bh, 6),
+                                           "W": round(min(1.0, rw / bw), 6), "H": round(min(1.0, rh / bh), 6),
+                                           "Unit": "normalized"}})
+        out.append({"AppliedToDimensions": {"W": pw, "H": ph, "Unit": "pixel"}, "RegionList": mine}
+                   if mine else None)
+    return out, []
 
 
 def parse_time(value) -> datetime | None:

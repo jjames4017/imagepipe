@@ -63,6 +63,10 @@ JOBS = {
     "recheck-reviews": "Review tab: re-check cards made under older rules",
     "recheck-conflicts-dry": "Conflicts tab: re-check cards made under older rules (dry run)",
     "recheck-conflicts": "Conflicts tab: re-check cards made under older rules",
+    "ss-fix-boxes-dry": "ScanSplitter: move ImagePipe's boxes onto their photos (dry run)",
+    "ss-fix-boxes": "ScanSplitter: move ImagePipe's boxes onto their photos",
+    "album-faces-dry": "Album photos: place named faces again (dry run)",
+    "album-faces": "Album photos: place named faces again",
     "ss-cleanup-dry": "ScanSplitter: delete finished ImagePipe projects (dry run)",
     "ss-cleanup": "ScanSplitter: delete finished ImagePipe projects",
     "phase2-find": "Phase 2: find photos and make batches",
@@ -154,6 +158,10 @@ def build_argv(job: str, opts: dict) -> list[str]:
         return ["phase3", "fetch-albums"]
     if job in ("recheck-reviews-dry", "recheck-reviews", "recheck-conflicts-dry", "recheck-conflicts"):
         return ["phase3", "recheck", "--scope", job.split("-")[1]] + (["--dry-run"] if job.endswith("-dry") else [])
+    if job in ("ss-fix-boxes-dry", "ss-fix-boxes"):
+        return ["scansplitter-fix-boxes"] + (["--dry-run"] if job.endswith("-dry") else [])
+    if job in ("album-faces-dry", "album-faces"):
+        return ["phase3", "replace-album-faces"] + (["--dry-run"] if job.endswith("-dry") else [])
     if job in ("ss-cleanup-dry", "ss-cleanup"):
         return ["scansplitter-cleanup"] + (["--dry-run"] if job.endswith("-dry") else [])
     if job in ("phase2-tidy-names-dry", "phase2-tidy-names"):

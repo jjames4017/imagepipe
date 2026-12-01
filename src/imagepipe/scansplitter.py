@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -174,9 +175,31 @@ def box_area(box: dict) -> float:
     return max(0.0, float(box.get("width", 0))) * max(0.0, float(box.get("height", 0)))
 
 
-def boxes_from(norm: list[list[float]], scan: dict, template: dict | None = None) -> list[dict]:
-    """ScanSplitter boxes (in the scan's pixels) from 0-1000 boxes. Keys a box ScanSplitter made has beyond the
-    position (rotation and the like) are copied from `template` with their neutral values."""
+A4_SHORT_MM = 210.0
+
+
+def shrink(width: float, height: float, margin: float) -> tuple[float, float]:
+    """A box made `margin` px smaller on every side - never below half its size (#127)."""
+    return max(width - 2 * margin, width / 2), max(height - 2 * margin, height / 2)
+
+
+def px_per_mm(scan: dict, dpi: float | None = None, src_width: float | None = None,
+              page_width_mm: float | None = None) -> float:
+    """Pixels per millimetre on a ScanSplitter scan (#127): from the page's real width (PDFs), else from the source
+    file's DPI and width, else assuming the page's short side is A4 width (210 mm)."""
+    w, h = float(scan.get("width") or 0), float(scan.get("height") or 0)
+    if w and page_width_mm:
+        return w / page_width_mm
+    if w and dpi and src_width:
+        return dpi / 25.4 * (w / src_width)
+    return min(w, h) / A4_SHORT_MM if w and h else 0.0
+
+
+def boxes_from(norm: list[list[float]], scan: dict, template: dict | None = None, margin: float = 0.0) -> list[dict]:
+    """ScanSplitter boxes (in the scan's pixels) from 0-1000 boxes. ScanSplitter places a box by its CENTRE
+    (x, y = centre_x, centre_y; #127). Each box is made `margin` px smaller on every side (Ollama boxes tend to take
+    in the white border; never below half size). Keys a box ScanSplitter made has beyond the position (angle and the
+    like) are copied from `template` with their neutral values. Ids 'ipc<n>' mark centre-placed boxes."""
     w, h = float(scan.get("width") or 0), float(scan.get("height") or 0)
     extra = {}
     for k, v in (template or {}).items():
@@ -185,9 +208,35 @@ def boxes_from(norm: list[list[float]], scan: dict, template: dict | None = None
         extra[k] = 0 if isinstance(v, (int, float)) and not isinstance(v, bool) else v
     out = []
     for n, (x1, y1, x2, y2) in enumerate(norm, 1):
-        out.append({**extra, "id": f"ip{n}", "x": round(x1 / 1000 * w), "y": round(y1 / 1000 * h),
-                    "width": round((x2 - x1) / 1000 * w), "height": round((y2 - y1) / 1000 * h)})
+        bw, bh = shrink((x2 - x1) / 1000 * w, (y2 - y1) / 1000 * h, margin)
+        out.append({**extra, "id": f"ipc{n}", "x": round((x1 + x2) / 2000 * w, 2), "y": round((y1 + y2) / 2000 * h, 2),
+                    "width": round(bw, 2), "height": round(bh, 2)})
     return out
+
+
+OLD_IP_BOX = re.compile(r"^ip\d+$")
+
+
+def fix_old_box(box: dict, margin: float = 0.0) -> dict | None:
+    """A box ImagePipe 0.9.7-0.9.10 sent (id 'ip<n>', x/y meant as its top-left but read by ScanSplitter as its
+    centre): moved by half its size so it sits on the photo, made `margin` px smaller on every side, and given an
+    'ipc' id so it is never moved twice. Other boxes: None (left alone)."""
+    if not OLD_IP_BOX.match(str(box.get("id", ""))):
+        return None
+    bw, bh = float(box.get("width") or 0), float(box.get("height") or 0)
+    nw, nh = shrink(bw, bh, margin)
+    return {**box, "id": "ipc" + str(box["id"])[2:], "x": round(float(box.get("x") or 0) + bw / 2, 2),
+            "y": round(float(box.get("y") or 0) + bh / 2, 2), "width": round(nw, 2), "height": round(nh, 2)}
+
+
+def box_rect(box: dict) -> tuple[float, float, float, float]:
+    """(left, top, width, height) of a ScanSplitter box on the page - its x/y are the centre (#127). A box turned by
+    about 90 degrees has its width and height swapped on the page."""
+    w, h = float(box.get("width") or 0), float(box.get("height") or 0)
+    ang = abs(float(box.get("angle") or box.get("rotation") or 0)) % 180
+    if 45 < ang < 135:
+        w, h = h, w
+    return float(box.get("x") or 0) - w / 2, float(box.get("y") or 0) - h / 2, w, h
 
 
 def coverage(scan: dict) -> float:

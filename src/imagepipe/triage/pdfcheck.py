@@ -37,7 +37,7 @@ from pathlib import Path
 
 from imagepipe.fspath import to_db
 from imagepipe.progress import Progress
-from imagepipe.phase3.albums import ollama_boxes, ollama_of
+from imagepipe.phase3.albums import ollama_boxes, ollama_of, shrink_mm
 from imagepipe.scansplitter import (
     MAX_PDF_PAGES,
     MAX_UPLOAD_BYTES,
@@ -567,6 +567,7 @@ class PdfChecker:
         auto = self.approval == "auto"
         ollama = ollama_of(self.cfg)  # 0.9.7 (#109): Ollama's photo boxes replace ScanSplitter's; you check them
         boxed = 0
+        widths = page_widths_mm(pdf) if ollama is not None else {}
         for page_no, scan in sorted(scans.items()):
             if page_no in self.carry:  # fetched before the old project was deleted: its photos are kept (#125)
                 try:
@@ -577,7 +578,10 @@ class PdfChecker:
                 continue
             if ollama is not None:
                 prog.set_extra(f"{pdf.name}: Ollama, page {page_no}")
-                ob = ollama_boxes(ss, ollama, project, scan["id"], scan)
+                from imagepipe.scansplitter import px_per_mm
+
+                ob = ollama_boxes(ss, ollama, project, scan["id"], scan,
+                                  shrink_mm(self.cfg) * px_per_mm(scan, page_width_mm=widths.get(page_no)))
                 boxed += 1 if ob["applied"] else 0
             elif auto and scan.get("boxes") and not scan.get("flags"):
                 ss.approve(project, scan["id"])
@@ -731,6 +735,21 @@ class PdfChecker:
                     say(f"ScanSplitter project {pid} was left empty, so it was deleted.")
             except ScanSplitterError:
                 pass
+
+
+def page_widths_mm(pdf: Path) -> dict[int, float]:
+    """Width in mm of each page as shown (rotation applied) - for millimetres on its ScanSplitter scan (#127)."""
+    try:
+        out = subprocess.run(["pdfinfo", "-f", "1", "-l", "9999", str(pdf)], capture_output=True, text=True,
+                             timeout=120).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    sizes, rots = {}, {}
+    for m in re.finditer(r"^Page\s+(\d+)\s+size:\s+([\d.]+)\s+x\s+([\d.]+)", out, re.M):
+        sizes[int(m.group(1))] = (float(m.group(2)), float(m.group(3)))
+    for m in re.finditer(r"^Page\s+(\d+)\s+rot:\s+(\d+)", out, re.M):
+        rots[int(m.group(1))] = int(m.group(2))
+    return {n: (h if rots.get(n, 0) % 180 == 90 else w) / 72 * 25.4 for n, (w, h) in sizes.items()}
 
 
 class _NoProg:

@@ -458,6 +458,20 @@ def cmd_phase3_recheck(cfg, args) -> int:
     return 0 if res["status"] == "finished" else 130
 
 
+def cmd_ss_fix_boxes(cfg, args) -> int:
+    from imagepipe.boxfix import run_fix_boxes
+
+    if cfg.triage is not None:
+        _triage_cfg(cfg)
+    return 0 if run_fix_boxes(cfg, args.dry_run)["status"] == "finished" else 130
+
+
+def cmd_phase3_replace_faces(cfg, args) -> int:
+    from imagepipe.boxfix import run_replace_faces
+
+    return 0 if run_replace_faces(cfg, args.dry_run)["status"] == "finished" else 130
+
+
 def cmd_ss_cleanup(cfg, args) -> int:
     from imagepipe.sscleanup import run_cleanup
 
@@ -708,6 +722,10 @@ def build_parser() -> argparse.ArgumentParser:
     p3r.add_argument("--scope", choices=("reviews", "conflicts"), default="reviews")
     p3r.add_argument("--dry-run", action="store_true", help="change nothing; list what would happen")
     p3r.set_defaults(func=cmd_phase3_recheck)
+    p3f2 = p3sub.add_parser("replace-album-faces", help="place named faces again on photos split from album pages, "
+                            "reading ScanSplitter's boxes the right way (#127)")
+    p3f2.add_argument("--dry-run", action="store_true", help="change nothing; list what would happen")
+    p3f2.set_defaults(func=cmd_phase3_replace_faces)
     p3s = p3sub.add_parser("status", help="batches done, reviews waiting")
     p3s.set_defaults(func=cmd_phase3_status)
 
@@ -715,6 +733,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "of projects deleted before they finished go back to the Review tab (#125)")
     ssc.add_argument("--dry-run", action="store_true", help="change nothing; list what would happen")
     ssc.set_defaults(func=cmd_ss_cleanup)
+    ssf = sub.add_parser("scansplitter-fix-boxes", help="move ImagePipe's boxes onto their photos on pages not "
+                         "approved yet (they were placed by the corner, ScanSplitter reads the centre) (#127)")
+    ssf.add_argument("--dry-run", action="store_true", help="change nothing; list what would happen")
+    ssf.set_defaults(func=cmd_ss_fix_boxes)
 
     lay = sub.add_parser("layered", help="layered TIFFs and Photoshop files: review list, working copies")
     lsub = lay.add_subparsers(dest="layered_command", required=True)
