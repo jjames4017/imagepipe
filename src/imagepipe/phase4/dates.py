@@ -9,8 +9,9 @@ Sources, first good one wins:
   6. folder / album name / caption - year or month (a guess: tagged date/possible)
 The file's modified time is never used: no date ('undated') is better than a wrong one.
 
-Scans (a scanner as the 'camera', and photos split from album pages): the scanner's date is the scan date, not the
-photo's - EXIF, file name and sidecar dates are ignored; only folder / album / caption years count.
+Scans (a scanner as the 'camera', and photos split from album pages): a scanner date from `scan_dates_from` (1995)
+on is the scan date, not the photo's - EXIF, file name and sidecar dates are ignored. Order for scans (#138): folder /
+album / caption year, then a scanner date from before 1995 (set on purpose - kept as a guess), else undated.
 
 Clearly wrong dates are removed and the next source used: a date in the future (future create dates are removed
 too, with nothing put in their place); before `digital_since` (1990) on a photo from a digital camera; a camera's
@@ -25,7 +26,7 @@ from datetime import datetime, timedelta
 from imagepipe.triage.naming import date_from_path, date_in_text, is_default_clock
 
 ORDER = ("exif", "takeout", "xmp", "filename")
-LABEL = {"hand": "set by hand", "exif": "camera EXIF", "takeout": "Google Takeout", "xmp": "XMP sidecar",
+LABEL = {"scan-year": "date set on the scan", "hand": "set by hand", "exif": "camera EXIF", "takeout": "Google Takeout", "xmp": "XMP sidecar",
          "filename": "file name", "folder": "folder name", "album": "album name", "caption": "caption"}
 
 
@@ -67,7 +68,7 @@ def wrong(value: str, now: datetime, digital: bool, since: int, clock: bool = Tr
     return None
 
 
-def decide(info: dict, now: datetime, since: int = 1990) -> dict:
+def decide(info: dict, now: datetime, since: int = 1990, scan_from: int = 1995) -> dict:
     """info: {hand, exif, create, takeout, xmp, name, folders, albums, captions, scan, digital}.
     Returns {date, source, guess, remove_exif, remove_create, conflict, notes}."""
     out = {"date": None, "source": None, "guess": False, "remove_exif": False, "remove_create": False,
@@ -89,8 +90,13 @@ def decide(info: dict, now: datetime, since: int = 1990) -> dict:
         found = date_from_path(name, []) if name else None
         if found and found[1] == "filename" and len(found[0]) >= 10:
             cands["filename"] = to_exif(found[0])
-    elif info.get("exif"):
-        out["notes"].append(f"scan: the scanner's date {info['exif']} is the scan date - not used")
+    scan_year = None
+    if info.get("scan") and info.get("exif"):
+        sd = parse(info["exif"])
+        if sd and sd.year < scan_from and not wrong(info["exif"], now, False, since, clock=False):
+            scan_year = info["exif"]  # set on purpose (no scanner wrote that year): a guess (#138)
+        else:
+            out["notes"].append(f"scan: the scanner's date {info['exif']} is the scan date - not used")
     good = {}
     for k in ORDER:
         if k in cands:
@@ -128,6 +134,9 @@ def decide(info: dict, now: datetime, since: int = 1990) -> dict:
         if guess and not wrong(to_exif(guess[0]), now, False, since, clock=False):
             out.update(date=to_exif(guess[0]), source=guess[1], guess=True)
             out["notes"].append(f"date guessed from the {LABEL[guess[1]]} ({guess[0]})")
+        elif scan_year:
+            out.update(date=scan_year, source="scan-year", guess=True)
+            out["notes"].append(f"scan: {scan_year} was set on the scan (before {scan_from}) - kept as a guess")
     exif = info.get("exif")
     if exif and out["date"] != exif and (info.get("scan") or "exif" not in good):
         out["remove_exif"] = True

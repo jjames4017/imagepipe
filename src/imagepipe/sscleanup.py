@@ -23,7 +23,6 @@ from __future__ import annotations
 import csv
 import json
 from datetime import datetime, timedelta
-from pathlib import Path
 
 from imagepipe.progress import Progress
 from imagepipe.scansplitter import ScanSplitter, ScanSplitterDown, ScanSplitterError
@@ -263,7 +262,7 @@ class Cleanup:
                 say("No ImagePipe projects in ScanSplitter to look at.")
             return {"status": "finished", "stats": {}}
         if not self.ss.health():
-            say(f"ScanSplitter isn't answering - projects not checked (nothing was changed).")
+            say("ScanSplitter isn't answering - projects not checked (nothing was changed).")
             return {"status": "finished", "stats": {"scansplitter-down": 1}}
         say(f"{'Dry run: ' if self.dry else ''}checking {len(projects):,} ImagePipe project(s) in ScanSplitter"
             + (" (nothing will change)" if self.dry else ""))

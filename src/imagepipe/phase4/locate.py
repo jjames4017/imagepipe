@@ -19,7 +19,7 @@ import json
 import re
 from datetime import datetime, timedelta
 
-from imagepipe.phase2.conflicts import km
+from imagepipe.phase2.conflicts import km  # noqa: F401 - also used by phase4.run as lc.km
 from imagepipe.phase4.dates import parse
 
 SCENE_LABELS = ["an outdoor photograph of a place, street, building or landscape",
@@ -45,7 +45,7 @@ def neighbours(db, fid: int, model: str | None, date: str | None, hours: float) 
     lo, hi = _fmt(when - timedelta(hours=hours)), _fmt(when + timedelta(hours=hours))
     base = ("SELECT id, gps_lat, gps_lon, date_taken FROM files WHERE camera_model=? AND gps_lat IS NOT NULL AND "
             "status != 'excluded' AND id != ? AND COALESCE(date_source, '') NOT IN ('guess', 'folder', 'album', "
-            "'caption') AND ")
+            "'caption', 'scan-year') AND ")
     b = db.execute(base + "date_taken >= ? AND date_taken <= ? ORDER BY date_taken DESC LIMIT 1",
                    (model, fid, lo, date)).fetchone()
     a = db.execute(base + "date_taken > ? AND date_taken <= ? ORDER BY date_taken ASC LIMIT 1",

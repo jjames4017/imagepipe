@@ -432,9 +432,16 @@ class ML:
         res = _post(f"{self.url}/embed", {"images": images_b64, "labels": labels})
         return res.get("logits") or [[0.0] * len(labels)] * len(images_b64)
 
-    def geo(self, images_b64: list[str]) -> list[dict]:
-        """GeoCLIP guesses: [{lat, lon, confidence 0-100, top}] (phase 4)."""
-        return _post(f"{self.url}/geo", {"images": images_b64})["guesses"]
+    def geo(self, images_b64: list[str], gallery: str | None = None) -> list[dict]:
+        """GeoCLIP guesses: [{lat, lon, confidence 0-100, top}] (phase 4); gallery: answer only with those places."""
+        body = {"images": images_b64}
+        if gallery:
+            body["gallery"] = gallery
+        return _post(f"{self.url}/geo", body)["guesses"]
+
+    def set_gallery(self, name: str, points: list) -> int:
+        """The places GeoCLIP may answer with for this gallery name (e.g. your own photos' places, #137)."""
+        return int(_post(f"{self.url}/geo/gallery", {"name": name, "points": points}).get("points") or 0)
 
 
 def album_score(logits: list[float]) -> float:
