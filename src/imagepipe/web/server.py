@@ -727,8 +727,8 @@ class App:
                                     ).fetchone()
                 extra3 = []
                 if "reviews" in have:
-                    extra3.append(f"{n(db.execute("SELECT COUNT(*) FROM reviews WHERE status='pending'").fetchone()[0])}"
-                                  " Review cards waiting")
+                    rv = db.execute("SELECT COUNT(*) FROM reviews WHERE status='pending'").fetchone()[0]
+                    extra3.append(f"{n(rv)} Review cards waiting")
                 if "album_splits" in have:
                     a = db.execute("SELECT COUNT(*) FROM album_splits WHERE status='sent'").fetchone()[0]
                     if a:
