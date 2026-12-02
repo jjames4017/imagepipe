@@ -409,7 +409,11 @@ def resolve(m, tools, conflict_id: int, choice: str, apply_similar: bool = False
             m.db.execute("UPDATE files SET sha256_written=? WHERE id=?", (meta.sha256_file(f["current_path"]), f["id"]))
         except OSError:
             pass
-        if value.get("none") or c["field"] == "place":
+        if c["field"] == "place":  # teach the place guesser (#137)
+            from imagepipe.phase4.places import record_choice
+
+            record_choice(m, f["id"], value, json.loads(c["candidates"] or "[]"))
+        elif value.get("none"):
             pass
         elif c["field"] == "date":
             m.db.execute("UPDATE files SET date_taken=?, date_source='review', undated=0, updated_at=? WHERE id=?",

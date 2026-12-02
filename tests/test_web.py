@@ -476,3 +476,30 @@ def test_recheck_and_cleanup_jobs_and_settings():
     assert _parse_scansplitter({}).delete_finished is True
     with pytest.raises(ConfigError):
         _parse_scansplitter({"delete_after_days": "-1"})
+
+
+def test_ready_counts_and_pipeline_file_search(tmp_path, monkeypatch):
+    """#139 Run tab ready counts; #136 Files tab finds files inside ImagePipe's flow."""
+    from tests.test_phase2 import make_cfg
+    from tests.test_phase3 import picture
+    from tests.test_phase3 import save as save_photo
+
+    cfg, stack = make_cfg(tmp_path, monkeypatch)
+    from imagepipe.phase2.run import run_phase2
+
+    for n in range(3):
+        save_photo(picture(40 + n), stack / "sorted" / "images" / "x" / f"p{n}.jpg")
+    app = App(cfg.path)
+    assert app.ready().get("phase2", "").startswith("Ready: 0 photos") or app.ready() == {}
+    run_phase2(cfg)
+    r = app.ready()
+    assert r["phase3"].startswith("Ready: 1 batches, 3 photos")
+    from imagepipe.manifest import Manifest
+
+    m = Manifest(cfg.manifest, cfg.tz)
+    pid, name = m.db.execute("SELECT pipeline_id, rel_path FROM files LIMIT 1").fetchone()
+    m.close()
+    res = app.pipeline_files(pid)
+    assert res["total"] == 1 and res["rows"][0]["pipeline_id"] == pid and "phase 2" in res["rows"][0]["stage"]
+    assert app.pipeline_files("p1.jpg")["total"] == 1                       # by its first name / path
+    assert app.pipeline_files("")["total"] == 0

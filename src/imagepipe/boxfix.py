@@ -20,7 +20,6 @@ from __future__ import annotations
 import csv
 import json
 from datetime import datetime
-from io import BytesIO
 from pathlib import Path
 
 from imagepipe.progress import Progress

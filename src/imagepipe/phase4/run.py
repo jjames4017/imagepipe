@@ -11,7 +11,6 @@ guesses go to the Conflicts tab (date, gps and place cards); nothing there is wr
 from __future__ import annotations
 
 import csv
-import json
 import random
 import re
 from datetime import datetime, timezone
@@ -40,7 +39,7 @@ CREATE TABLE IF NOT EXISTS p4_files (
 );
 CREATE INDEX IF NOT EXISTS idx_files_model_date ON files (camera_model, date_taken);
 """
-GUESS_SOURCES = ("folder", "album", "caption")
+GUESS_SOURCES = ("folder", "album", "caption", "scan-year")
 
 
 def say(msg: str) -> None:
@@ -72,6 +71,8 @@ class Phase4(Phase2):
         self.geo_ok = False
         self.ollama = None
         self._geocoder = None
+        self.own = None          # your own photos' look-alike index (#137)
+        self.limited = False     # GeoCLIP limited to your places is ready
 
     def bump(self, k: str, n: int = 1) -> None:
         self.stats[k] = self.stats.get(k, 0) + n
@@ -94,6 +95,30 @@ class Phase4(Phase2):
                 self.ml = None
         if self.p4.use_ollama:
             self.ollama = ollama_of(self.cfg)
+        if self.p4.own_photos or (self.ml and self.geo_ok):
+            self.build_own()
+
+    def build_own(self) -> None:
+        """Your own photos with a place: the look-alike index, and GeoCLIP's limited gallery (#137)."""
+        from imagepipe.phase3 import features as ft
+        from imagepipe.phase4.places import OwnPhotos, towns
+
+        tables = {r[0] for r in self.m.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "p3_files" not in tables:
+            return
+        say("Loading your photos with a place (look-alike index) ...")
+        own = OwnPhotos(self.m.db)
+        say(f"  {len(own):,} photos with a place")
+        if self.p4.own_photos and len(own):
+            self.own = own
+        if self.ml and self.geo_ok:
+            pts = own.points() + towns()
+            try:
+                n = self.ml.set_gallery("own", pts)
+                self.limited = n > 0
+                say(f"  GeoCLIP limited to {n:,} places (yours + NZ/AU towns)")
+            except ft.MLError as exc:
+                say(f"  GeoCLIP gallery not set ({exc}) - no GeoCLIP second opinion this run")
 
     def geocoder(self):
         if self._geocoder is None:
@@ -150,7 +175,7 @@ class Phase4(Phase2):
     # -- stage 7 -----------------------------------------------------------------------------------
     def stage7(self, f, now: datetime) -> list[str]:
         info, md = self.info(f)
-        d = dt.decide(info, now, self.p4.digital_since)
+        d = dt.decide(info, now, self.p4.digital_since, self.p4.scan_dates_from)
         raw = meta.is_raw(f["current_path"])
         tags: dict = {}
         did = []
@@ -159,6 +184,9 @@ class Phase4(Phase2):
             if d["guess"]:
                 tags.update(_keyword_tags(["date/possible"], raw))
             did.append(f"date {d['date']} from the {dt.LABEL[d['source']]}")
+        elif d["guess"] and d["date"]:  # e.g. a year set on a scan, kept as it is: marked a guess (#138)
+            tags.update(_keyword_tags(["date/possible"], raw))
+            did.append(f"date {d['date']} kept as a guess ({dt.LABEL[d['source']]})")
         elif d["remove_exif"]:
             tags.update({"XMP-exif:DateTimeOriginal": ""} if raw else {
                 "EXIF:DateTimeOriginal": "", "XMP-exif:DateTimeOriginal": "", "EXIF:OffsetTimeOriginal": "",
@@ -243,47 +271,71 @@ class Phase4(Phase2):
         return self.guess_place(f, key)
 
     def guess_place(self, f, key: str) -> list[str]:
+        """Your own look-alike photos first, GeoCLIP limited to your places as a second opinion, Ollama when both
+        are unsure (#137). A card only at guess_confidence (60 %) or more; written as a place keyword, never GPS."""
         from imagepipe.phase3 import features as ft
 
-        info_scan = self._is_scan(f)
-        if info_scan and not self.p4.geoclip_scans:
+        if self._is_scan(f) and not self.p4.geoclip_scans:
             self.bump(key + "no-location")
             return ["scan - no place guess (Settings > Phase 4)"]
-        if not (self.ml and self.geo_ok) and not self.ollama:
+        if not self.own and not self.limited and not self.ollama:
             self.bump(key + "no-location")
             return ["no location found"]
+        im = b64 = None
+        if self.ml or self.ollama:
+            try:
+                im = ft.load(f["current_path"])
+                b64 = ft.jpeg_b64(im)
+            except Exception as exc:  # noqa: BLE001
+                self.bump(key + "no-location")
+                return [f"picture not readable: {type(exc).__name__}"]
+        thr = self.p4.guess_confidence
+        cands: list[dict] = []
         try:
-            im = ft.load(f["current_path"])
-        except Exception as exc:  # noqa: BLE001
-            self.bump(key + "no-location")
-            return [f"picture not readable: {type(exc).__name__}"]
-        b64 = ft.jpeg_b64(im)
-        cand = None
-        try:
-            if self.ml and self.geo_ok:
-                if not lc.outdoor(self.ml.scores([b64], lc.SCENE_LABELS)[0]):
-                    self.bump(key + "no-location")
-                    return ["indoors / close-up - no place guess"]
-                g = self.ml.geo([b64])[0]
-                place = self.geocoder().places([(g["lat"], g["lon"])])[0]
-                if place and g["confidence"] >= self.p4.guess_confidence:
-                    cand = lc.place_candidate("geoclip", "GeoCLIP (from the picture)", place, g["confidence"])
-            if cand is None and self.ollama:
+            if self.ml and b64 and not lc.outdoor(self.ml.scores([b64], lc.SCENE_LABELS)[0]):
+                self.bump(key + "no-location")
+                return ["indoors / close-up - no place guess"]
+            own = geo = None
+            if self.own:
+                emb = self.m.db.execute("SELECT emb FROM p3_files WHERE file_id=?", (f["id"],)).fetchone()
+                own = self.own.guess(emb[0] if emb else None, {f["id"]})
+            if self.limited and b64:
+                geo = self.ml.geo([b64], gallery="own")[0]
+            if own and geo and lc.km((own["lat"], own["lon"]), (geo["lat"], geo["lon"])) <= 25:
+                conf = min(100.0, max(own["confidence"], geo["confidence"]) + 10)
+                if conf >= thr:
+                    cands.append(self._cand("both", "your look-alike photos and GeoCLIP agree", own, conf))
+            else:
+                if own and own["confidence"] >= thr:
+                    cands.append(self._cand("own", f"your look-alike photos ({own['n']} of 10 there)", own,
+                                            own["confidence"]))
+                if geo and geo["confidence"] >= thr:
+                    cands.append(self._cand("geoclip", "GeoCLIP, limited to your places", geo, geo["confidence"]))
+            if not cands and self.ollama and im is not None:
                 o = lc.ask_ollama_place(self.ollama[0], self.ollama[1], im)
-                if o["place"] and o["confidence"] >= self.p4.guess_confidence:
-                    cand = lc.place_candidate("ollama", f"Ollama ({o['clue'] or 'a clue in the picture'})",
-                                              o["place"], o["confidence"])
+                if o["place"] and o["confidence"] >= thr:
+                    cands.append(lc.place_candidate("ollama", f"Ollama ({o['clue'] or 'a clue in the picture'})",
+                                                    o["place"], o["confidence"]))
         except ft.MLError as exc:
             self.bump("guess-errors")
             return [f"place guess failed: {exc}"[:200]]
-        if cand is None:
+        cands = [c for c in cands if c.get("place")]
+        if not cands:
             self.bump(key + "no-location")
-            return [f"no place guess at {self.p4.guess_confidence:g} % or more"]
+            return [f"no place guess at {thr:g} % or more"]
+        rec = max(cands, key=lambda c: c["confidence"])
         self.bump(key + "place-to-review")
         if not self.dry:
-            cf.add(self.m, f["id"], "place", f"place|{cand['key']}", [cand, lc.NONE_CAND],
-                   {**cand, "why": "a guess from the picture - written as a place keyword, not GPS"})
-        return [f"place guess to review: {cand['note']}"]
+            cf.add(self.m, f["id"], "place", "place|" + "|".join(c["key"] for c in cands), cands + [lc.NONE_CAND],
+                   {**rec, "why": "a guess - written as a place keyword, not GPS"
+                    + ("; the guessers disagree" if len(cands) > 1 else "")})
+        return ["place guess to review: " + "; ".join(c["note"] for c in cands)]
+
+    def _cand(self, key: str, source: str, g: dict, conf: float) -> dict:
+        place = self.geocoder().places([(g["lat"], g["lon"])])[0]
+        c = lc.place_candidate(key, source, place, conf) if place else {"key": key}
+        c.update(lat=round(g["lat"], 5), lon=round(g["lon"], 5))
+        return c
 
     def _is_scan(self, f) -> bool:
         from imagepipe.phase3.features import is_scanner
@@ -408,22 +460,29 @@ def gazetteer() -> dict[str, list[tuple[float, float, str]]]:
 
 
 COMMON = {"home", "park", "beach", "school", "church", "north", "south", "east", "west", "christmas", "wedding",
-          "holiday", "family", "party", "photos", "album", "scans", "scan", "pictures", "images", "camera", "summer",
-          "winter", "spring", "autumn", "trip", "hall", "house", "farm", "garden", "river", "lake", "mount", "city"}
+          "holiday", "holidays", "family", "party", "photos", "album", "scans", "scan", "pictures", "images", "camera",
+          "summer", "winter", "spring", "autumn", "trip", "hall", "house", "farm", "garden", "river", "lake", "mount",
+          "city", "ball", "bear", "research", "court", "gold", "card", "work", "birthday", "friends", "kids", "baby",
+          "camping", "backup", "documents", "desktop", "misc", "other", "new", "old", "photo", "batch", "drive",
+          "station", "bridge", "point", "bay", "island", "valley", "hill", "hills", "creek", "springs", "harbour",
+          "port", "fern", "rose", "grace", "victoria", "queen", "king", "prince", "union", "mission", "esk", "ohau"}
+LOCAL = ("NZ", "AU")
 
 
-def known_place(texts: list[str], gaz: dict) -> tuple[float, float, str, str] | None:
-    """(lat, lon, cc, name) for one unambiguous place named in these texts (1-3 word names)."""
+def known_place(sources: list[tuple[str, str]], gaz: dict) -> tuple[float, float, str, str] | None:
+    """(lat, lon, cc, name) for one unambiguous place named in these (text, kind) sources - kind 'places' (a
+    Places/ keyword), 'album' or 'folder'. NZ/AU towns first; elsewhere only from a Places/ keyword; ordinary words
+    never count (#137)."""
     found = {}
-    for t in texts:
+    for t, kind in sources:
         words = re.findall(r"[A-Za-z][A-Za-z'-]+", t or "")
         for n in (3, 2, 1):
             for i in range(len(words) - n + 1):
                 name = " ".join(words[i:i + n]).lower()
                 if name in COMMON or name not in gaz:
                     continue
-                spots = gaz[name]
-                if len({s[2] for s in spots}) == 1 and all(
+                spots = [s for s in gaz[name] if s[2] in LOCAL] or (gaz[name] if kind == "places" else [])
+                if spots and len({s[2] for s in spots}) == 1 and all(
                         meta_km(spots[0][:2], s[:2]) <= 50 for s in spots):
                     found[name] = spots[0]
     if len(found) != 1:
@@ -437,24 +496,26 @@ def meta_km(a, b) -> float:
 
 
 def run_geotest(cfg, count: int = 200) -> dict:
-    """How well GeoCLIP places scans (whose place is known from a keyword, caption, album or folder name) compared
-    with camera photos that have real GPS: hits within 25 km / 200 km / the same country per confidence band."""
+    """How well each place guesser does (#137): plain GeoCLIP, GeoCLIP limited to your places, and your own
+    look-alike photos (leaving out photos from the same camera within a day, so it can't just copy the same
+    outing) - on scans whose place is known from a Places/ keyword, album or folder name, and on camera photos with
+    real GPS. Hits within 25 km / 200 km / the same country per confidence band. Changes nothing."""
     from imagepipe.phase3 import features as ft
 
     p = Phase4(cfg)
     try:
         t = cfg.tools
         p.ml = ft.ML(t.ml.url if t and t.ml else "")
-        if not p.ml.health().get("geo"):
-            say("imagepipe-ml has no GeoCLIP yet - update the imagepipe-ml image first.")
-            return {"status": "finished", "results": {}}
+        p.geo_ok = bool(p.ml.health().get("geo"))
+        if not p.geo_ok:
+            say("imagepipe-ml has no GeoCLIP - only your-own-photos is tested.")
+        p.p4.own_photos = True
+        p.build_own()
         say("Loading place names (offline) ...")
         gaz = gazetteer()
-        rows = p.m.db.execute("SELECT * FROM files WHERE status IN ('processed', 'pending-conflict') AND "
-                              "current_path IS NOT NULL").fetchall()
-        rnd = random.Random(130)
-        rows = list(rows)
-        rnd.shuffle(rows)
+        rows = list(p.m.db.execute("SELECT * FROM files WHERE status IN ('processed', 'pending-conflict') AND "
+                                   "current_path IS NOT NULL").fetchall())
+        random.Random(130).shuffle(rows)
         gps, scans = [], []
         with Progress("Finding test photos", total=len(rows), unit="photos") as prog:
             for f in rows:
@@ -467,56 +528,83 @@ def run_geotest(cfg, count: int = 200) -> dict:
                     if len(scans) >= count:
                         continue
                     md = meta.read_meta(p.tools.r, f["current_path"])
-                    kp = known_place((md.get("keywords") or []) + (md.get("captions") or []) +
-                                     [md.get("title") or ""] + p.folders_of(f["id"]), gaz)
+                    srcs = [(k.split("|", 1)[-1].split("/", 1)[-1], "places") for k in md.get("keywords") or []
+                            if k.startswith(("Places|", "Places/"))]
+                    srcs += [(k.split("|", 1)[-1].split("/", 1)[-1], "album") for k in md.get("keywords") or []
+                             if k.startswith(("Albums|", "Albums/"))]
+                    srcs += [(x, "folder") for x in p.folders_of(f["id"])]
+                    kp = known_place(srcs, gaz)
                     if kp:
                         scans.append((f, kp))
                 elif f["gps_lat"] is not None and f["camera_model"] and len(gps) < count:
                     gps.append((f, (f["gps_lat"], f["gps_lon"], None, "GPS")))
         say(f"Test photos: {len(scans):,} scans with a known place, {len(gps):,} camera photos with GPS")
         geo = p.geocoder()
+        methods = (["plain", "limited"] if p.geo_ok else []) + (["own"] if p.own else [])
         out_rows, table = [], {}
-        with Progress("GeoCLIP guesses", total=len(scans) + len(gps), unit="photos") as prog:
+        with Progress("Place guesses", total=(len(scans) + len(gps)) * max(1, len(methods)), unit="guesses") as prog:
             for group, items in (("scans", scans), ("gps", gps)):
                 for f, truth in items:
-                    prog.update(extra=Path(f["current_path"]).name)
-                    try:
-                        g = p.ml.geo([ft.jpeg_b64(ft.load(f["current_path"]))])[0]
-                    except Exception as exc:  # noqa: BLE001
-                        out_rows.append([group, f["pipeline_id"], "", "", "", "", "", f"error: {exc}"[:200]])
-                        continue
                     t_cc = truth[2] or (geo.places([(truth[0], truth[1])])[0] or " ").split()[-1]
-                    g_cc = (geo.places([(g["lat"], g["lon"])])[0] or " ").split()[-1]
-                    dist = cf.km((truth[0], truth[1]), (g["lat"], g["lon"]))
-                    band = next(b for b in BANDS if b[0] <= g["confidence"] < b[1])
-                    cell = table.setdefault((group, band), [0, 0, 0, 0])
-                    cell[0] += 1
-                    cell[1] += dist <= 25
-                    cell[2] += dist <= 200
-                    cell[3] += t_cc == g_cc
-                    out_rows.append([group, f["pipeline_id"], truth[3], f"{truth[0]:.4f},{truth[1]:.4f}",
-                                     f"{g['lat']:.4f},{g['lon']:.4f}", g["confidence"], round(dist, 1),
-                                     "same country" if t_cc == g_cc else f"{t_cc} vs {g_cc}"])
+                    b64 = None
+                    for meth in methods:
+                        prog.update(extra=f"{meth}: {Path(f['current_path']).name}")
+                        try:
+                            if meth == "own":
+                                emb = p.m.db.execute("SELECT emb FROM p3_files WHERE file_id=?", (f["id"],)).fetchone()
+                                when = dt.parse(f["date_taken"])
+                                cam = f["camera_model"] or ""
+
+                                def skip(i, when=when, cam=cam):
+                                    if not when or not cam or p.own.cams[i] != cam:
+                                        return False
+                                    o = dt.parse(p.own.dates[i])
+                                    return bool(o and abs((o - when).total_seconds()) < 86400)
+                                g = p.own.guess(emb[0] if emb else None, {f["id"]}, skip)
+                            else:
+                                b64 = b64 or ft.jpeg_b64(ft.load(f["current_path"]))
+                                g = p.ml.geo([b64], gallery="own" if meth == "limited" and p.limited else None)[0]
+                        except Exception as exc:  # noqa: BLE001
+                            out_rows.append([group, meth, f["pipeline_id"], truth[3], "", "", "", "", f"error: {exc}"[:200]])
+                            continue
+                        if not g:
+                            out_rows.append([group, meth, f["pipeline_id"], truth[3], "", "", "", "", "no guess"])
+                            continue
+                        g_cc = (geo.places([(g["lat"], g["lon"])])[0] or " ").split()[-1]
+                        dist = cf.km((truth[0], truth[1]), (g["lat"], g["lon"]))
+                        band = next(b for b in BANDS if b[0] <= g["confidence"] < b[1])
+                        cell = table.setdefault((group, meth, band), [0, 0, 0, 0])
+                        cell[0] += 1
+                        cell[1] += dist <= 25
+                        cell[2] += dist <= 200
+                        cell[3] += t_cc == g_cc
+                        out_rows.append([group, meth, f["pipeline_id"], truth[3], f"{truth[0]:.4f},{truth[1]:.4f}",
+                                         f"{g['lat']:.4f},{g['lon']:.4f}", g["confidence"], round(dist, 1),
+                                         "same country" if t_cc == g_cc else f"{t_cc} vs {g_cc}"])
         out_dir = cfg.reports_dir / "phase4"
         out_dir.mkdir(parents=True, exist_ok=True)
         stamp = f"{datetime.now(cfg.tz):%Y%m%d-%H%M%S}"
         with open(out_dir / f"geotest-{stamp}.csv", "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
-            w.writerow(["group", "pipeline_id", "known place", "truth", "guess", "confidence", "km", "country"])
+            w.writerow(["group", "method", "pipeline_id", "known place", "truth", "guess", "confidence", "km",
+                        "country"])
             w.writerows(out_rows)
-        lines = ["| group | confidence | photos | within 25 km | within 200 km | same country |", "|---|---|---|---|---|---|"]
+        names = {"plain": "GeoCLIP", "limited": "GeoCLIP (your places)", "own": "your photos"}
+        lines = ["| group | guesser | confidence | photos | within 25 km | within 200 km | same country |",
+                 "|---|---|---|---|---|---|---|"]
         for group in ("scans", "gps"):
-            for b in BANDS:
-                c = table.get((group, b))
-                if c:
-                    pc = lambda n: f"{n} ({100 * n / c[0]:.0f} %)"  # noqa: E731
-                    lines.append(f"| {group} | {b[0]}-{min(b[1], 100)} % | {c[0]} | {pc(c[1])} | {pc(c[2])} | "
-                                 f"{pc(c[3])} |")
+            for meth in methods:
+                for b in BANDS:
+                    c = table.get((group, meth, b))
+                    if c:
+                        pc = lambda n, c=c: f"{n} ({100 * n / c[0]:.0f} %)"  # noqa: E731
+                        lines.append(f"| {group} | {names[meth]} | {b[0]}-{min(b[1], 100)} % | {c[0]} | {pc(c[1])} | "
+                                     f"{pc(c[2])} | {pc(c[3])} |")
         md_path = out_dir / f"geotest-{stamp}.md"
-        md_path.write_text("# GeoCLIP test\n\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        md_path.write_text("# Place guess test\n\n" + "\n".join(lines) + "\n", encoding="utf-8")
         say("\n".join(lines))
         say(f"Report: {md_path}")
-        return {"status": "finished", "results": {f"{k[0]} {k[1][0]}-{k[1][1]}": v for k, v in table.items()},
+        return {"status": "finished", "results": {f"{k[0]} {k[1]} {k[2][0]}-{k[2][1]}": v for k, v in table.items()},
                 "report": str(md_path)}
     finally:
         p.close()

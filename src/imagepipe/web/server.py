@@ -623,6 +623,133 @@ class App:
                 parts.append(f"({' '.join(argv)} took too long)")
         return "\n\n".join(p for p in parts if p)
 
+    def pipeline_files(self, q: str, offset: int = 0, limit: int = 50) -> dict:
+        """Files inside ImagePipe's flow (#136) - by pipeline ID, current or first name, or part of a path. Read-only:
+        where each is now, its stage, what it waits on."""
+        q = (q or "").strip()
+        if not q:
+            return {"rows": [], "total": 0}
+        db = self._manifest_ro()
+        if db is None:
+            return {"rows": [], "total": 0}
+        with db:
+            have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            like = f"%{q}%"
+            where = ("(f.pipeline_id = ? OR f.current_path LIKE ? OR f.rel_path LIKE ? OR EXISTS (SELECT 1 FROM copies c "
+                     "WHERE c.file_id=f.id AND c.original_path LIKE ?))")
+            params = [q.upper().rsplit(".", 1)[0], like, like, like]
+            total = db.execute(f"SELECT COUNT(*) FROM files f WHERE {where}", params).fetchone()[0]
+            rows = db.execute(f"SELECT f.* FROM files f WHERE {where} ORDER BY f.id LIMIT ? OFFSET ?",
+                              params + [max(1, min(limit, 200)), max(0, offset)]).fetchall()
+            out = []
+            for f in rows:
+                keys = f.keys()
+                orig = db.execute("SELECT original_path FROM copies WHERE file_id=? ORDER BY id LIMIT 1",
+                                  (f["id"],)).fetchone()
+                stage = f["status"] or ""
+                if stage == "excluded":
+                    stage = f"excluded ({f['excluded_reason'] or '?'})" if "excluded_reason" in keys else "excluded"
+                elif f["batch"]:
+                    done = ["phase 2"]
+                    for t, label in (("p3_batches", "phase 3"), ("p4_batches", "phase 4")):
+                        if t in have and db.execute(f"SELECT 1 FROM {t} WHERE name=? AND status='done'",
+                                                    (f["batch"],)).fetchone():
+                            done.append(label)
+                    stage = f"{stage} - batch {f['batch']}, done: {', '.join(done)}"
+                waits = []
+                if "reviews" in have:
+                    k = db.execute("SELECT COUNT(*) FROM reviews WHERE status='pending' AND (file_id=? OR other_id=?)",
+                                   (f["id"], f["id"])).fetchone()[0]
+                    if k:
+                        waits.append(f"{k} Review card(s)")
+                if "conflicts" in have:
+                    k = db.execute("SELECT COUNT(*) FROM conflicts WHERE status='pending' AND file_id=?",
+                                   (f["id"],)).fetchone()[0]
+                    if k:
+                        waits.append(f"{k} Conflicts card(s)")
+                path = f["current_path"] or ""
+                out.append({"id": f["id"], "pipeline_id": f["pipeline_id"], "name": os.path.basename(path),
+                            "path": path, "stage": stage, "waits": ", ".join(waits),
+                            "original": orig[0] if orig else "", "size": f["size"] if "size" in keys else None,
+                            "date": f["date_taken"] if "date_taken" in keys else None})
+            return {"rows": out, "total": total}
+
+    def ready(self) -> dict:
+        """What each Run tab step has waiting (#139): {step: text}. Read-only; never fails the page."""
+        out: dict[str, str] = {}
+
+        def n(v) -> str:
+            return f"{int(v or 0):,}"
+
+        def tables(db) -> set:
+            return {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+        try:
+            tdb = self._triage_db()
+        except (ConfigError, sqlite3.Error):
+            tdb = None
+        if tdb is not None:
+            with tdb:
+                try:
+                    st = dict(tdb.execute("SELECT status, COUNT(*) FROM files WHERE status IN ('catalogued', "
+                                          "'planned', 'changed', 'error') GROUP BY status").fetchall())
+                    pdf = 0
+                    if "pdf_checks" in tables(tdb):
+                        pdf = tdb.execute("SELECT COUNT(*) FROM pdf_checks WHERE state IN ('waiting-review', "
+                                          "'checking')").fetchone()[0]
+                    out["triage"] = (f"Ready: {n(st.get('catalogued'))} files to plan, {n(st.get('planned'))} "
+                                     f"planned to move" + (f", {n(st.get('changed'))} changed" if st.get("changed")
+                                                           else "") +
+                                     (f", {n(st.get('error'))} in error" if st.get("error") else "") +
+                                     (f"; {n(pdf)} photo PDFs waiting in ScanSplitter" if pdf else ""))
+                except sqlite3.Error:
+                    pass
+        try:
+            db = self._manifest_ro()
+        except (ConfigError, sqlite3.Error):
+            db = None
+        if db is None:
+            return out
+        with db:
+            try:
+                have = tables(db)
+                w = db.execute("SELECT COUNT(*) FROM files WHERE status='waiting'").fetchone()[0]
+                planned = db.execute("SELECT COUNT(*), COALESCE(SUM(files), 0) FROM batches WHERE status IN "
+                                     "('planned', 'processing')").fetchone()
+                out["phase2"] = f"Ready: {n(w)} photos found and waiting" + (
+                    f" ({n(planned[0])} batches planned)" if planned[0] else "")
+                if "p3_batches" in have:
+                    r3 = db.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(b.files), 0) FROM batches b LEFT JOIN p3_batches p ON "
+                        "p.name=b.name WHERE b.status='processed' AND COALESCE(p.status, '') != 'done'").fetchone()
+                else:
+                    r3 = db.execute("SELECT COUNT(*), COALESCE(SUM(files), 0) FROM batches WHERE status='processed'"
+                                    ).fetchone()
+                extra3 = []
+                if "reviews" in have:
+                    rv = db.execute("SELECT COUNT(*) FROM reviews WHERE status='pending'").fetchone()[0]
+                    extra3.append(f"{n(rv)} Review cards waiting")
+                if "album_splits" in have:
+                    a = db.execute("SELECT COUNT(*) FROM album_splits WHERE status='sent'").fetchone()[0]
+                    if a:
+                        extra3.append(f"{n(a)} album pages waiting in ScanSplitter")
+                out["phase3"] = f"Ready: {n(r3[0])} batches, {n(r3[1])} photos" + (
+                    "; " + ", ".join(extra3) if extra3 else "")
+                if "p3_batches" in have:
+                    done4 = "p4_batches" in have
+                    r4 = db.execute(
+                        "SELECT COUNT(*), COALESCE(SUM((SELECT COUNT(*) FROM files f WHERE f.batch=p.name AND "
+                        "f.status IN ('processed', 'pending-conflict'))), 0) FROM p3_batches p " +
+                        ("LEFT JOIN p4_batches q ON q.name=p.name WHERE p.status='done' AND COALESCE(q.status, '') "
+                         "!= 'done'" if done4 else "WHERE p.status='done'")).fetchone()
+                    c = db.execute("SELECT COUNT(*) FROM conflicts WHERE status='pending'").fetchone()[0] \
+                        if "conflicts" in have else 0
+                    out["phase4"] = f"Ready: {n(r4[0])} batches, {n(r4[1])} photos" + (
+                        f"; {n(c)} Conflicts cards waiting" if c else "")
+            except sqlite3.Error:
+                pass
+        return out
+
     def _triage_db(self) -> sqlite3.Connection | None:
         cfg = self.cfg()
         if not cfg.triage or not cfg.triage.database.is_file():
@@ -795,6 +922,11 @@ def make_handler(app: App):
                     self._json({"data": app.config_data(), "raw": app.raw_config()})
                 elif url.path == "/api/job":
                     self._json(app.runner.snapshot(int(q.get("since") or 0)))
+                elif url.path == "/api/pipeline-files":
+                    self._json(app.pipeline_files(q.get("q") or "", int(q.get("offset") or 0),
+                                                  int(q.get("limit") or 50)))
+                elif url.path == "/api/ready":
+                    self._json(app.ready())
                 elif url.path == "/api/status":
                     self._json({"text": app.status_text()})
                 elif url.path == "/api/plan":

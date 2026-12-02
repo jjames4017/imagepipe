@@ -76,6 +76,9 @@ class FakeServers:
                         logits.append([8.0 if c == kind else 0.0 for c, _t in ft.LABELS] +
                                       [album] * len(ft.ALBUM_LABELS))
                     return self.send({"embeddings": embs, "logits": logits})
+                if self.path == "/geo/gallery":  # GeoCLIP limited to your places (#137)
+                    fake.calls["gallery"] = len(data.get("points") or [])
+                    return self.send({"ok": True, "points": len(data.get("points") or [])})
                 if self.path == "/geo":  # GeoCLIP (phase 4): somewhere near Rotorua, NZ
                     fake.calls["geo"] = fake.calls.get("geo", 0) + 1
                     return self.send({"guesses": [{"lat": -38.137, "lon": 176.251, "confidence": 72.0, "top": []}
@@ -250,8 +253,11 @@ def test_ml_server_handler():
     class Geo:  # GeoCLIP stand-in (phase 4)
         available = True
 
-        def guess(self, images):
-            return [{"lat": 1.0, "lon": 2.0, "confidence": 55.0, "top": []} for _ in images]
+        def guess(self, images, gallery=None):
+            return [{"lat": 1.0, "lon": 2.0, "confidence": 55.0 if not gallery else 66.0, "top": []} for _ in images]
+
+        def set_gallery(self, name, points):
+            return len(points)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(Stub(), Geo()))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -263,6 +269,8 @@ def test_ml_server_handler():
         assert ml.geo([ft.jpeg_b64(picture(1, size=(64, 48)))]) == [{"lat": 1.0, "lon": 2.0, "confidence": 55.0,
                                                                       "top": []}]
         assert mod._km((0, 0), (0, 1)) == pytest.approx(111.2, abs=0.2)
+        assert ml.set_gallery("own", [[1, 2], [3, 4]]) == 2
+        assert ml.geo([ft.jpeg_b64(picture(1, size=(64, 48)))], gallery="own")[0]["confidence"] == 66.0
     finally:
         srv.shutdown()
 

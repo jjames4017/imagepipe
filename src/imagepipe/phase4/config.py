@@ -15,6 +15,8 @@ class Phase4Config:
     geoclip: bool = True              # guess places from the picture (imagepipe-ml GeoCLIP) when nothing else works
     geoclip_scans: bool = False       # also for scans and album-split photos (decided after the GeoCLIP test)
     digital_since: int = 1990         # a digital-camera date before this year is wrong
+    scan_dates_from: int = 1995       # a scanner date from this year on is the scan date; earlier: set on purpose
+    own_photos: bool = True           # guess places from your own look-alike photos with GPS (#137)
     use_ollama: bool = True           # Ollama as a tie-breaker when GeoCLIP is unsure (landmarks, signs)
 
 
@@ -41,6 +43,8 @@ def parse_phase4(data) -> Phase4Config:
             geoclip=flag("geoclip"),
             geoclip_scans=flag("geoclip_scans"),
             digital_since=int(data.get("digital_since", d.digital_since)),
+            scan_dates_from=int(data.get("scan_dates_from", d.scan_dates_from)),
+            own_photos=flag("own_photos"),
             use_ollama=flag("use_ollama"),
         )
     except (TypeError, ValueError) as exc:

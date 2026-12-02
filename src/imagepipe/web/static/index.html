@@ -53,6 +53,8 @@
   .rec { border:1px solid var(--line); border-radius:8px; padding:8px 10px; margin-bottom:8px; }
   .rec .field { grid-template-columns: 180px 1fr; border-bottom:0; padding:4px 0; }
   .msg { padding:8px 12px; border-radius:6px; margin:8px 0; display:none; }
+  .ready { margin:-4px 0 8px; font-weight:600; color:var(--accent, #2b5fd9); }
+  .ready:empty { display:none; }
   .warn-banner { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 12px; border-radius:6px; margin:8px 0; background:rgba(180,71,26,.12); }
   .warn-banner[hidden] { display:none; }
   .msg.on { display:block; } .msg.err { background:rgba(180,71,26,.12); color:var(--warn); } .msg.good { background:rgba(34,122,75,.12); color:var(--ok); }
@@ -117,6 +119,7 @@
     <div class="grid">
       <div class="card">
         <h2>Step 1 - Triage</h2>
+        <p class="ready" data-ready="triage"></p>
         <p class="sub">Sort the triage sources: scan (read-only), plan (dry run), then apply (moves files).</p>
         <div class="row"><span class="muted">Source</span><select id="t-source"></select>
           <span class="muted">Scan reads</span><select id="t-reread">
@@ -177,6 +180,7 @@
       </div>
       <div class="card">
         <h2>Step 4 - Phase 2</h2>
+        <p class="ready" data-ready="phase2"></p>
         <p class="sub" id="p2-state"></p>
         <div class="row"><span class="muted">Batch</span><input type="text" id="p2-batch" placeholder="next waiting" style="width:150px;min-width:150px">
           <span class="muted">Number of batches</span><input type="text" id="p2-count" placeholder="1" title="a number, or all" style="width:90px;min-width:90px">
@@ -202,6 +206,7 @@
       </div>
       <div class="card">
         <h2>Step 5 - Phase 3</h2>
+        <p class="ready" data-ready="phase3"></p>
         <p class="sub">Classify (screenshots, memes, documents), similar duplicates and RAW working copies, for batches
           phase 2 has finished. Needs imagepipe-ml (Settings &gt; External tools). Run the dry run first: nothing moves,
           and every decision is listed on the Review tab marked automatic or review.</p>
@@ -220,6 +225,7 @@
       </div>
       <div class="card">
         <h2>Step 6 - Phase 4</h2>
+        <p class="ready" data-ready="phase4"></p>
         <p class="sub">Stage 7 dates and stage 8 location, for batches phase 3 has finished. Dates come from the best source
           (set by hand, camera EXIF, Takeout, XMP sidecar, file name, then folder/album as a guess) - never the file's
           modified time; wrong and future dates are removed. Photos without GPS get the location of same-camera photos
@@ -300,7 +306,8 @@
   <section class="tab" id="tab-files">
     <div class="card">
       <h2>Files</h2>
-      <p class="sub">Search the files triage has placed and move them to another triage destination. Files keep their
+      <p class="sub">Search every file in the flow: what triage has placed (below, can be moved) and what's inside ImagePipe
+        (further down: processing, excluded by ImagePipe, later the library - shown, not moved). Triage files keep their
         original sub-folders, companions (sidecars, Live Photo clips) go with them, the triage database and the Actions
         tab are updated, and a PDF you move is left alone by Check PDFs. Nothing is overwritten or deleted.</p>
       <div class="row">
@@ -317,6 +324,10 @@
       <table><thead><tr><th></th><th>Name</th><th>In</th><th>Original place</th><th class="num">Size</th></tr></thead>
         <tbody id="fl-rows"></tbody></table>
       <div class="pager"><button class="b" id="fl-prev">Previous</button><button class="b" id="fl-next">Next</button></div>
+      <h3 style="margin-top:18px">In ImagePipe <span class="muted" id="pf-count" style="font-weight:400;font-size:13px"></span></h3>
+      <table><thead><tr><th></th><th>ID / name</th><th>Where it is now</th><th>Stage</th><th>Waiting on</th><th>First place</th></tr></thead>
+        <tbody id="pf-rows"></tbody></table>
+      <div class="pager"><button class="b" id="pf-prev">Previous</button><button class="b" id="pf-next">Next</button></div>
     </div>
   </section>
 
@@ -448,7 +459,7 @@ $$("#nav button").forEach(b => b.onclick = async () => {
   $$("section.tab").forEach(s => s.classList.toggle("on", s.id === "tab-" + b.dataset.tab));
   ({status: loadStatus, plan: () => loadPlan(0), actions: () => loadActions(0), conflicts: () => loadConflicts(0), review: () => loadReviews(0),
     files: loadFileDests,
-    reports: loadReports, settings: loadSettings})[b.dataset.tab]?.();
+    reports: loadReports, settings: loadSettings, run: loadReady})[b.dataset.tab]?.();
 });
 
 // ---------- meta
@@ -525,10 +536,12 @@ $("#pause").onclick = async () => {
   poll();
 };
 
+let readyFor = null;
 async function poll() {
   let s;
   try { s = await api("/api/job?since=" + lineCount); } catch { return; }
   const j = s.job, running = j && ["running", "paused", "stopping"].includes(j.status);
+  if (j && !running && j.id !== readyFor) { readyFor = j.id; loadReady(); }
   $$("[data-job]").forEach(b => b.disabled = running);
   $("#stop").disabled = !running || j.status === "stopping";
   const paused = j && j.status === "paused";
@@ -635,8 +648,23 @@ async function searchFiles(off) {
     $("#fl-prev").disabled = flOff === 0; $("#fl-next").disabled = flOff + FL_PAGE >= r.total;
   } catch (e) { $("#fl-count").textContent = ""; showMsg($("#fl-msg"), e.message, false); }
 }
-$("#fl-search").onclick = () => searchFiles(0);
-$("#fl-q").onkeydown = e => { if (e.key === "Enter") searchFiles(0); };
+let pfOff = 0; const PF_PAGE = 50;
+async function searchPipeline(off) {
+  pfOff = Math.max(0, off);
+  $("#pf-count").textContent = "searching...";
+  try {
+    const r = await api("/api/pipeline-files?" + new URLSearchParams({q: $("#fl-q").value, offset: pfOff, limit: PF_PAGE}));
+    $("#pf-count").textContent = `${r.total.toLocaleString()} file(s)`;
+    $("#pf-rows").innerHTML = r.rows.map(f => `<tr><td><img class="zoomable" loading="lazy" style="max-width:72px;max-height:72px" src="/api/thumb?file_id=${f.id}" data-file="${f.id}" data-label="${esc(f.pipeline_id || "")}" alt="" onerror="this.remove()"></td>
+      <td><b>${esc(f.pipeline_id || "")}</b><div class="muted">${esc(f.name)}${f.date ? " - " + esc(f.date) : ""}</div></td>
+      <td class="path">${esc(f.path)}</td><td>${esc(f.stage)}</td><td>${esc(f.waits || "")}</td>
+      <td class="path">${esc(f.original || "")}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">Nothing found.</td></tr>`;
+    $("#pf-prev").disabled = pfOff === 0; $("#pf-next").disabled = pfOff + PF_PAGE >= r.total;
+  } catch (e) { $("#pf-count").textContent = ""; showMsg($("#fl-msg"), e.message, false); }
+}
+$("#pf-prev").onclick = () => searchPipeline(pfOff - PF_PAGE); $("#pf-next").onclick = () => searchPipeline(pfOff + PF_PAGE);
+$("#fl-search").onclick = () => { searchFiles(0); searchPipeline(0); };
+$("#fl-q").onkeydown = e => { if (e.key === "Enter") { searchFiles(0); searchPipeline(0); } };
 $("#fl-prev").onclick = () => searchFiles(flOff - FL_PAGE); $("#fl-next").onclick = () => searchFiles(flOff + FL_PAGE);
 $("#fl-all").onchange = () => $$("[data-fid]").forEach(c => { c.checked = $("#fl-all").checked; });
 $("#fl-move").onclick = async () => {
@@ -730,6 +758,12 @@ async function processBatch(scope, prefix, kind, field) {
     showMsg($(`#${prefix}-msg`), "Started - follow it on the Run tab. Come back here when it has finished.", true); poll(); }
   catch (e) { showMsg($(`#${prefix}-msg`), e.message, false); }
 }
+// what each Run tab step has waiting (#139)
+async function loadReady() {
+  try { const r = await api("/api/ready"); $$("[data-ready]").forEach(p => p.textContent = r[p.dataset.ready] || ""); }
+  catch (e) { /* the counts are a convenience - never stop the page */ }
+}
+loadReady();
 // cards made under older rules (#124): a banner with Re-check
 function showOutdated(prefix, n) {
   $(`#${prefix}-outdated`).hidden = !n;
@@ -753,7 +787,7 @@ function markCard(el, saved, chosen) {
 // ---------- picture zoom (about 3 times the card size)
 document.addEventListener("click", e => {
   const img = e.target.closest("img.zoomable"); if (!img) return;
-  const imgs = $$("img.zoomable", img.closest(".thumbs")), z = $("#zoom");
+  const imgs = $$("img.zoomable", img.closest(".thumbs") || img.parentElement), z = $("#zoom");
   // 1-2 pictures as big as the window allows; 3 or more at 3x the card size in a row that scrolls (#121)
   z.classList.toggle("pair", imgs.length === 2); z.classList.toggle("many", imgs.length > 2);
   const size = imgs.length > 2 ? 1080 : 2048;

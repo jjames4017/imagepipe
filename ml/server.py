@@ -5,7 +5,9 @@ A small HTTP service (no web framework) that ImagePipe calls with batches of sma
     GET  /health   -> {"ok", "model", "device", "gpu": {name, total_mb, free_mb}|null, "dim"}
     POST /embed    {"images": [base64 JPEG...], "labels": ["a photo", ...]?}
                    -> {"embeddings": [[float...]...] (L2-normalised), "logits": [[float...]...]?}
-    POST /geo      {"images": [base64 JPEG...]}            (GeoCLIP, phase 4 - 0.10.0)
+    POST /geo/gallery {"name": "own", "points": [[lat, lon]...]}  -> {"ok": true, "points": n}   (0.10.1)
+                   a named list of places GeoCLIP may answer with (e.g. only places in your own photos)
+    POST /geo      {"images": [base64 JPEG...], "gallery": "own"?}   (GeoCLIP, phase 4 - 0.10.0)
                    -> {"guesses": [{"lat", "lon", "confidence", "top": [[lat, lon, prob]...]}...]}
                    confidence (0-100) = GeoCLIP's probability share of its top 50 guesses lying within
                    GEO_KM (200) km of its best guess: how sure it is of the area, not of the exact spot.
@@ -117,6 +119,17 @@ class GeoBackend:
         self.model = None
         self.lock = threading.Lock()
         self.error = None
+        self.galleries: dict = {}
+
+    def set_gallery(self, name: str, points: list) -> int:
+        import torch
+
+        with self.lock:
+            model = self._load()
+            dev = model.logit_scale.device
+            self.galleries[name] = torch.tensor([[float(a), float(b)] for a, b in points], dtype=torch.float32,
+                                                device=dev)
+            return len(points)
 
     @property
     def available(self) -> bool:
@@ -140,22 +153,30 @@ class GeoBackend:
             self.model = m
         return self.model
 
-    def guess(self, images: list) -> list[dict]:
+    def guess(self, images: list, gallery: str | None = None) -> list[dict]:
         import tempfile
 
         out = []
         with self.lock:
             model = self._load()
-            for im in images:
-                with tempfile.NamedTemporaryFile(suffix=".jpg") as tmp:
-                    im.save(tmp.name, "JPEG", quality=92)
-                    gps, prob = model.predict(tmp.name, top_k=50)
-                top = [[float(g[0]), float(g[1]), float(p)] for g, p in zip(gps.tolist(), prob.tolist())]
-                best = top[0]
-                total = sum(t[2] for t in top) or 1.0
-                near = sum(t[2] for t in top if _km(best, t) <= GEO_KM)
-                out.append({"lat": best[0], "lon": best[1], "confidence": round(100.0 * near / total, 1),
-                            "top": top[:10]})
+            default = model.gps_gallery
+            if gallery:
+                if gallery not in self.galleries:
+                    raise ValueError(f"no gallery '{gallery}' - send it to /geo/gallery first")
+                model.gps_gallery = self.galleries[gallery]
+            try:
+                for im in images:
+                    with tempfile.NamedTemporaryFile(suffix=".jpg") as tmp:
+                        im.save(tmp.name, "JPEG", quality=92)
+                        gps, prob = model.predict(tmp.name, top_k=min(50, len(model.gps_gallery)))
+                    top = [[float(g[0]), float(g[1]), float(p)] for g, p in zip(gps.tolist(), prob.tolist())]
+                    best = top[0]
+                    total = sum(t[2] for t in top) or 1.0
+                    near = sum(t[2] for t in top if _km(best, t) <= GEO_KM)
+                    out.append({"lat": best[0], "lon": best[1], "confidence": round(100.0 * near / total, 1),
+                                "top": top[:10]})
+            finally:
+                model.gps_gallery = default
         return out
 
 
@@ -190,20 +211,25 @@ def make_handler(backend, geo=None):
             self.send({"error": "not found"}, 404)
 
         def do_POST(self):
-            if self.path not in ("/embed", "/geo"):
+            if self.path not in ("/embed", "/geo", "/geo/gallery"):
                 return self.send({"error": "not found"}, 404)
             n = int(self.headers.get("Content-Length") or 0)
             if n <= 0 or n > MAX_BODY:
                 return self.send({"error": "body missing or too large"}, 413)
             try:
                 req = json.loads(self.rfile.read(n))
+                if self.path == "/geo/gallery":
+                    if geo is None or not geo.available:
+                        return self.send({"error": "GeoCLIP isn't installed in this imagepipe-ml"}, 501)
+                    return self.send({"ok": True, "points": geo.set_gallery(str(req.get("name") or "own"),
+                                                                            req.get("points") or [])})
                 imgs = req.get("images") or []
                 if not isinstance(imgs, list) or not imgs or len(imgs) > MAX_IMAGES:
                     return self.send({"error": f"send 1 to {MAX_IMAGES} images"}, 400)
-                if self.path == "/geo":
+                if self.path.startswith("/geo"):
                     if geo is None or not geo.available:
                         return self.send({"error": "GeoCLIP isn't installed in this imagepipe-ml"}, 501)
-                    return self.send({"guesses": geo.guess(decode(imgs))})
+                    return self.send({"guesses": geo.guess(decode(imgs), req.get("gallery") or None)})
                 labels = req.get("labels") or None
                 emb, logits = backend.embed(decode(imgs), labels)
             except Exception as exc:  # noqa: BLE001 - reported to the caller
