@@ -1,3 +1,7 @@
+> **This project has moved.** ImagePipe is now **Cur8**: https://github.com/cur8-ai/pipeline
+> (images `ghcr.io/cur8-ai/cur8` and `ghcr.io/cur8-ai/cur8-ml`). The full history is there; nothing new is done
+> here. Issues and pull requests: please use the new repository.
+
 # ImagePipe
 
 A repeatable, never-delete photo ingest pipeline. Drop photos (and PDF scans of
